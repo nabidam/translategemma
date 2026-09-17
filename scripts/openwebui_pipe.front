@@ -1,8 +1,8 @@
 """
 title: TranslateGemma Translation Pipe (Deterministic)
 author: TranslateGemma Team
-description: Select this pipe as the model and every message becomes a translation request. Files, pasted text, and references like "translate this" are resolved deterministically, the document never touches a chat LLM (no context overflow, no chatty replies, nothing re-emitted), the full structured translation is streamed back as the reply, and it is attached as a downloadable file.
-version: 1.0.1
+description: Select this pipe as the model and every message becomes a translation request. Files, pasted text, and references like "translate this" are resolved deterministically, the document never touches a chat LLM (no context overflow, no chatty replies, nothing re-emitted), the full structured translation is streamed back as the reply, and it is attached as a downloadable file. Languages: the source is auto-detected (English→Persian, Persian→English by default); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian") and the pipe guides them — in their language — whenever the direction is missing or ambiguous.
+version: 1.1.0
 license: MIT
 requirements: requests, pydantic
 """
@@ -52,13 +52,29 @@ class Pipe:
             default="model",
             description="Model identifier served by vLLM",
         )
+        ACTIVE_LANGUAGES: str = Field(
+            default="en,fa,ru,zh",
+            description=(
+                "Comma-separated ISO codes accepted as source/target "
+                "(e.g. 'en,fa,ru,zh'). Requested languages outside the set "
+                "are rejected with a guide; add codes here to enable more."
+            ),
+        )
         DEFAULT_SOURCE_LANG: str = Field(
-            default="en",
-            description="Default source language ISO code (e.g. en, fa, de, fr, ru)",
+            default="",
+            description=(
+                "Force this source language code instead of auto-detecting it "
+                "from the text (blank = auto-detect)"
+            ),
         )
         DEFAULT_TARGET_LANG: str = Field(
-            default="fa",
-            description="Default target language ISO code (e.g. fa, en, de, fr, ru)",
+            default="",
+            description=(
+                "Fallback target when the user names none and the auto "
+                "direction (English input→Persian, Persian input→English) does "
+                "not apply — e.g. Russian or Chinese input (blank = ask the "
+                "user with a guide)"
+            ),
         )
         MAX_NEW_TOKENS: int = Field(
             default=512,
@@ -80,11 +96,11 @@ class Pipe:
     class UserValves(BaseModel):
         source_lang: str = Field(
             default="",
-            description="Personal default source language code (leave blank for system default)",
+            description="Personal source language code (blank = auto-detect from the text)",
         )
         target_lang: str = Field(
             default="",
-            description="Personal default target language code (leave blank for system default)",
+            description="Personal target language code (blank = auto: English input→Persian, Persian input→English)",
         )
 
     def __init__(self):
@@ -107,43 +123,61 @@ class Pipe:
         stream = bool(body.get("stream", False))
 
         current_idx, current_text = last_user_message(messages)
+        active = parse_active_languages(self.valves.ACTIVE_LANGUAGES)
         # /translate [src] [tgt] ... works on the pipe too (language override
-        # + optional inline text).
+        # + optional inline text). Natural-language direction words ("to
+        # English", "به فارسی", "English to Russian") are parsed from the
+        # message itself, in English or Persian.
         text_arg = current_text if current_text.strip().startswith("/translate") else ""
+        directive = directive_from_message(current_text, active)
 
         info = await resolve_source(
-            text_arg, messages, __files__, include_assistant_history=False
+            text_arg, messages, __files__,
+            include_assistant_history=False, directive=directive,
         )
         file_names = info["file_names"]
         resolved = sanitize_document(info["text"])
 
+        # Direction: command > inline directive > user valves > auto
+        # (source detected; target flipped en→fa / fa→en) > system fallback
+        # > a localized guide when the user must decide. Resolved on
+        # `resolved or ""` so a bare language message ("to German") gets the
+        # inactive-language guide even when there is no text yet.
+        direction = resolve_direction(
+            resolved or "",
+            info["cmd_src"] or (directive[0] if directive else None),
+            info["cmd_tgt"] or (directive[1] if directive else None),
+            __user__,
+            self.valves.DEFAULT_SOURCE_LANG,
+            self.valves.DEFAULT_TARGET_LANG,
+            active,
+        )
+
         if not resolved:
             if info["unreadable_files"]:
                 names = ", ".join(info["unreadable_files"][:3])
-                error = (
+                return (
                     f"The attached file ({names}) has no readable text yet. "
                     "Its content extraction may still be running or failed — wait a "
                     "moment and send the message again. For files, use the "
                     "'Using Entire Document' upload mode (Settings → Interface → "
                     "File → Default Upload Mode) so the full text is available."
                 )
-            else:
-                error = (
-                    "Nothing to translate. Attach a document or paste the text — "
-                    "every message sent to this pipe is a translation request. "
-                    "Use '/translate [src] [tgt] ...' to override the languages "
-                    f"(defaults: {self.valves.DEFAULT_SOURCE_LANG} → "
-                    f"{self.valves.DEFAULT_TARGET_LANG})."
+            if direction["status"] == "inactive_lang":
+                return guide_text(
+                    "inactive_lang", direction["detail"],
+                    message_lang(current_text), active,
                 )
-            return error
+            return guide_text(
+                "no_text", None, message_lang(current_text), active
+            )
 
-        src, tgt = resolve_languages(
-            info["cmd_src"] or None,
-            info["cmd_tgt"] or None,
-            __user__,
-            self.valves.DEFAULT_SOURCE_LANG,
-            self.valves.DEFAULT_TARGET_LANG,
-        )
+        if direction["status"] != "ok":
+            return guide_text(
+                direction["status"], direction["detail"],
+                message_lang(current_text), active,
+            )
+        src, tgt = direction["src"], direction["tgt"]
         split = len(resolved) > 250 or "\n" in resolved
         word_count = len(resolved.split())
         source_desc = (

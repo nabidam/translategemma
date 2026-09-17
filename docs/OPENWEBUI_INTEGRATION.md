@@ -4,10 +4,10 @@ This guide details how to integrate the fine-tuned and merged **TranslateGemma-2
 1. **Official multimodal template compliance** and stop-token preservation (`[1, 106]`).
 2. **Context resolution** (e.g., *"translate this"*, *"translate the above message"*).
 3. **Document & file translation** (handling full file uploads with structure-preserving chunked batching).
-4. **Interactive `/translate` slash command** with default language fallback.
+4. **Smart language direction**: the source is auto-detected from the text, English input defaults to Persian and Persian input to English, the user can name the target or the full pair in English or Persian ("to English", "به فارسی", "English to Russian", `/translate en fa …`), and anything missing or ambiguous is answered with a **guide in the user's language** instead of a guess.
 
 > **Verified against the OpenWebUI v0.11.3 source.** The tool in section 2 is
-> version 2.4.0 and is the canonical copy kept in `scripts/openwebui_tool.py`
+> version 2.6.0 and is the canonical copy kept in `scripts/openwebui_tool.py`
 > (tests: `tests/test_openwebui_tool.py`). It is written for how v0.11.3
 > *actually* delivers file content to tools (see section 5), which differs from
 > older OpenWebUI versions:
@@ -42,10 +42,10 @@ Standard OpenWebUI chat endpoints pass only a flat string (`{"role": "user", "co
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                           OpenWebUI v0.11.3                             │
 │                                                                         │
-│  User uploads document or types: /translate [text]                      │
+│  User pastes text, uploads a doc, or says "to English" / "به فارسی"     │
 │                                                                         │
 │  ┌───────────────────────────────────────────────────────────────────┐  │
-│  │ OpenWebUI Tool: translategemma_tool (Workspace > Tools, v2.5.0)   │  │
+│  │ OpenWebUI Tool: translategemma_tool (Workspace > Tools, v2.6.0)   │  │
 │  │ - Self-resolves the text: RAG <context> block of the current      │  │
 │  │   message, __files__ full content (in-process, no 10k cap),       │  │
 │  │   <attached_files> ids, or conversation history — the base model  │  │
@@ -55,7 +55,8 @@ Standard OpenWebUI chat endpoints pass only a flat string (`{"role": "user", "co
 │  │ - Strips non-translatable OCR artifacts (base64 images, HTML)     │  │
 │  │ - Every result attaches to the chat as a file (downloadable)      │  │
 │  │ - Structure-preserving split: split_sentences=True (>250 chars)   │  │
-│  │ - Sends live progress status chips via __event_emitter__          │  │
+│  │ - Auto direction: source auto-detected; target flipped en→fa/fa→en│  │
+│  │ - Missing/ambiguous direction -> localized guide, no gateway call │  │
 │  └─────────────────────────────────┬─────────────────────────────────┘  │
 └────────────────────────────────────┼────────────────────────────────────┘
                                      │ HTTP POST (Internal Docker Network)
@@ -88,7 +89,7 @@ IS the assistant reply, so nothing is ever relayed or re-emitted.*
 
 In OpenWebUI v0.11.3, custom extensibility uses **Tools** (`class Tools:`).
 
-This v2.5.0 tool implementation includes:
+This v2.6.0 tool implementation includes:
 - **Self-served content resolution**: The tool reads `__messages__` and `__files__` itself and finds the text to translate. The base model only says *"translate"* — it does **not** retype document content into the tool argument. This removes the two failure modes of v1:
   - *Long documents got shortened*: the model could not reproduce 10k+ chars verbatim in a tool argument (and the built-in `view_file` caps at 10,000 chars by default). The tool now sends the complete text to the gateway.
   - *Mixed-up sources*: with two or more sources in one chat, v1's "last non-empty message" fallback could grab the previous translation or an old source. v2 resolves in a deterministic order (below) and never selects a prior `translate` result as a source.
@@ -96,8 +97,9 @@ This v2.5.0 tool implementation includes:
 - **OCR artifact stripping (v2.2)**: before the gateway call, the resolved text is cleaned of non-translatable payloads — base64 image data-URIs, markdown images (alt text kept), HTML comments and tags (inner text kept). OCR-generated markdown embeds image data inline; "translating" it produced garbage and inflated the token count until the relay back through the base model overflowed its context window. A document that is images/binary only now returns an explicit "no translatable text" error.
 - **A downloadable file for every translation (v2.2 attachment, storage in v2.3, always-on in v2.4)**: every successful translation is attached to the chat as a file via OpenWebUI's own `chat:message:files` mechanism (persisted to the message via `Chats.add_message_files_by_id_and_message_id`) and stored as a **real OpenWebUI file** (`Storage.upload_file` + `Files.insert_new_file`, no RAG processing), so the chat chip previews the markdown and its name is a working link to `/files/{id}/content` — i.e. the file can actually be **downloaded**; the file also appears in Workspace → Files. For translations longer than the `RELAY_MAX_CHARS` valve (default 8000 chars) the file is the *only* delivery path: the base model receives a one-line acknowledgement instruction instead of the document-sized text (it never reads or re-emits it). For shorter results the file is attached **alongside** the normal reply, which the model still relays verbatim (`ALWAYS_ATTACH_FILE` valve, default on, restores the attach-only-when-large behaviour when off). Without storage access the attachment degrades to a content-only (preview-only) entry.
 - **Structure-preserving chunking**: For inputs exceeding 250 characters or containing newlines, it automatically sets `split_sentences: True`. The gateway splits the document into **blocks** (paragraphs, headings, list/table lines) and keeps the original separators as data: a block that fits the token budget translates as a whole unit (also the best unit for MT quality), an over-budget block descends to lines (structural blocks) or `pysbd` sentences with their original gaps (prose), and a unit still over budget is hard-sliced at token boundaries. Code fences (```/~~~) and `$$` math blocks pass through **verbatim** — they never reach the model. Rejoining is exact (`translated unit + original separator`), so the output keeps the input's markdown structure instead of collapsing to one line.
-- **User & Global Valves**: Preserves default language fallbacks (`en` ➔ `fa`).
-- **Shared deterministic core (v2.5.0)**: resolution, sanitization, the gateway call, and file delivery live in one canonical core (`scripts/translation_core.py`) shared with the section-2b pipe. Both deployables are **generated** by `scripts/build_deployables.py` (which also re-splices these doc blocks to stay byte-identical) — edit the core or a `*.front` file, never the generated `.py`.
+- **Smart language direction (v2.6.0)**: the source language is **auto-detected from the text by Unicode script** (Latin→`en`, Arabic→`fa`, Cyrillic→`ru`, CJK→`zh` — a character census where the dominant script wins, so a Persian document full of English technical terms is still Persian). Target resolution, in order: explicit argument > `/translate` command > **direction words in the user's message** (English or Persian: "to English", "into Persian", "به فارسی", "from English", "از فارسی", "English to Russian", "از انگلیسی به فارسی", `en->fa`) > the user's personal valves > the **flip rule** (English input→Persian, Persian input→English) > the `DEFAULT_TARGET_LANG` valve > a **guide**. Guides are localized (Persian message → Persian guide) and are returned instead of guessing: Russian/Chinese input with no named target, undetectable source, source==target, or a language outside the `ACTIVE_LANGUAGES` valve (default `en,fa,ru,zh`) each get a short guide with the exact phrasings that work — including the bare follow-up: after a guide, the user answers with just "to English" / "به انگلیسی" and the tool re-resolves the same text from the file/history (a stateless two-step, no re-paste). A document body containing "to English" is never hijacked: only short instruction lines (or the whole message when it is short) are parsed for direction.
+- **User & Global Valves**: `ACTIVE_LANGUAGES` (comma-separated active set), `DEFAULT_SOURCE_LANG` (blank = auto-detect; set to force), `DEFAULT_TARGET_LANG` (blank = flip rule + guides; set to a silent fallback for ru/zh input), plus per-user `source_lang`/`target_lang`. The pre-2.6 saved default pair (`en`, `fa`) is read as "auto" so existing deployments upgrade without forcing an English source on Persian text.
+- **Shared deterministic core (v2.5.0)**: resolution, sanitization, direction, the gateway call, and file delivery live in one canonical core (`scripts/translation_core.py`) shared with the section-2b pipe. Both deployables are **generated** by `scripts/build_deployables.py` (which also re-splices these doc blocks to stay byte-identical) — edit the core or a `*.front` file, never the generated `.py`.
 
 **Resolution order** (first match wins):
 1. `text` argument, when it is real content (not a reference like `"this"`). If the model instead dumps the whole current message, the `<context>` block inside it is mined.
@@ -114,8 +116,8 @@ Navigate in OpenWebUI to **Workspace → Tools → Add Tool (`+`)**, name it `tr
 """
 title: TranslateGemma Translation Tool (Context & File Aware)
 author: TranslateGemma Team
-description: High-accuracy translation using finetuned TranslateGemma 27B. Self-resolves the text to translate from uploaded documents, conversation context, and inline text — no manual copy/paste by the model. Never falls back to the system prompt. Strips non-translatable artifacts (base64 image blobs, HTML) before translating. Every successful translation is attached to the chat as a downloadable file (stored in OpenWebUI file storage); large translations are delivered as that file alone, with a short acknowledgement instead of making the base model re-emit them.
-version: 2.5.0
+description: High-accuracy translation using finetuned TranslateGemma 27B. Self-resolves the text to translate from uploaded documents, conversation context, and inline text — no manual copy/paste by the model. Never falls back to the system prompt. Strips non-translatable artifacts (base64 image blobs, HTML) before translating. Every successful translation is attached to the chat as a downloadable file (stored in OpenWebUI file storage); large translations are delivered as that file alone, with a short acknowledgement instead of making the base model re-emit them. Languages: the source is auto-detected (English→Persian, Persian→English by default); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian"); when the direction is missing or ambiguous the tool returns a guide for the user to relay verbatim.
+version: 2.6.0
 license: MIT
 requirements: requests, pydantic
 """
@@ -145,16 +147,24 @@ import requests
 __all__ = [
     "TEXT_LIKE_EXT",
     "TranslationClient",
+    "DEFAULT_ACTIVE_LANGUAGES",
     "attached_file_ids",
     "context_blocks",
     "current_remainder",
+    "detect_language",
+    "directive_from_message",
     "file_text",
     "file_text_by_id",
+    "guide_text",
+    "is_pure_directive",
     "is_referential",
     "last_user_message",
+    "message_lang",
     "msg_text",
+    "parse_active_languages",
     "parse_command",
-    "resolve_languages",
+    "parse_direction",
+    "resolve_direction",
     "resolve_source",
     "sanitize_document",
     "store_translation_file",
@@ -318,22 +328,67 @@ def is_referential(text: str) -> bool:
     return any(clean.startswith(prefix) for prefix in _REFERENCE_PREFIXES) and len(clean) < 30
 
 
+def _code_token(token: str):
+    """Map a command token to a language code: known codes and names map to
+    their code, region-form codes ('pt-br') pass through as-is (the active
+    set rejects them with a guide later), content words map to None."""
+    t = (token or "").lower()
+    if not t:
+        return None
+    if t in _NAME_TO_CODE:
+        return _NAME_TO_CODE[t]
+    if re.fullmatch(r"[a-z]{2,3}-[a-z0-9]{1,8}", t):
+        return t
+    return None
+
+
+def _is_bare_code(token: str) -> bool:
+    """True for short ISO-style codes ('fa', 'pt-br') — never for full names
+    or content words. Only such codes may stand bare as the one-slot command
+    form ('/translate fa <text>'), so 'chinese food recipes' is never
+    swallowed as a target; names may still appear in the pair form."""
+    t = (token or "").lower()
+    if re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{1,8})?", t) is None:
+        return False
+    return _code_token(token) is not None
+
+
 def parse_command(text: str) -> tuple:
-    """Split a /translate command into (body, source_lang, target_lang)."""
+    """Split a /translate command into (body, source_lang, target_lang).
+
+    Forms:
+      /translate <src->|src:|src tgt> <body>   explicit pair (codes or names)
+      /translate <code> <body>                 one ISO code = the target only
+      /translate <body>                        languages resolved automatically
+    Only known languages count as language slots, so content that merely
+    starts with a word like "chinese" is never mistaken for a pair.
+    """
     clean = (text or "").strip()
+    if not clean.lower().startswith("/translate"):
+        return clean, None, None
+    rest = clean[len("/translate"):].strip()
+    if not rest:
+        return "", None, None
     m = re.match(
-        r"^/translate\s+([a-zA-Z]{2,5}(?:-[a-zA-Z0-9]+)?)"
-        r"(?:->|:|\s+)"
-        r"([a-zA-Z]{2,5}(?:-[a-zA-Z0-9]+)?)\s+(.+)$",
-        clean,
+        r"^(?P<src>[A-Za-z]{2,8}(?:-[A-Za-z0-9]+)?)\s*(?:->|→|:)\s*"
+        r"(?P<tgt>[A-Za-z0-9]{2,8}(?:-[A-Za-z0-9]+)?)\s+(?P<body>.+)$",
+        rest,
         re.DOTALL | re.IGNORECASE,
     )
     if m:
-        return m.group(3).strip(), m.group(1).lower(), m.group(2).lower()
-    m = re.match(r"^/translate\s+(.+)$", clean, re.DOTALL | re.IGNORECASE)
-    if m:
-        return m.group(1).strip(), None, None
-    return clean, None, None
+        return m.group("body").strip(), m.group("src").lower(), m.group("tgt").lower()
+    tokens = rest.split(None, 2)
+    c1 = _code_token(tokens[0])
+    if len(tokens) >= 2:
+        c2 = _code_token(tokens[1])
+        if c1 and c2:
+            body = tokens[2].strip() if len(tokens) > 2 else ""
+            return body, c1, c2
+        if _is_bare_code(tokens[0]) and c2 is None:
+            return rest[len(tokens[0]):].strip(), None, c1
+    elif c1:
+        return "", None, c1
+    return rest, None, None
 
 
 def current_remainder(current_text: str, reference: str) -> str:
@@ -478,13 +533,25 @@ def resolve_from_messages(
     return "", ""
 
 
-async def resolve_source(text_arg: str, messages, files, include_assistant_history: bool = True) -> dict:
+async def resolve_source(
+    text_arg: str,
+    messages,
+    files,
+    include_assistant_history: bool = True,
+    directive=None,
+) -> dict:
     """The full source-resolution pipeline shared by the tool and the pipe.
 
     `text_arg` is the tool's `text` argument, or "" for the pipe (which
-    always resolves from the conversation itself). Returns a dict with
-    'text', 'source', 'file_names', 'unreadable_files', 'cmd_src',
-    'cmd_tgt'.
+    always resolves from the conversation itself). `directive` is the
+    (src, tgt, span) triple from directive_from_message — explicit language
+    words the current message carries outside any /translate command. A
+    message that is nothing but a directive ("to English", "به فارسی")
+    carries no text of its own: its source resolves from the attached file
+    or the history, never from the directive itself.
+
+    Returns a dict with 'text', 'source', 'file_names', 'unreadable_files',
+    'cmd_src', 'cmd_tgt'.
     """
     # 1. Attached files on the CURRENT message (full text, no viewer caps).
     file_parts = []
@@ -507,6 +574,9 @@ async def resolve_source(text_arg: str, messages, files, include_assistant_histo
     # 2. Parse /translate command for language overrides.
     clean, cmd_src, cmd_tgt = parse_command(text_arg)
 
+    current_idx, current_text = last_user_message(messages)
+    pure_directive = directive is not None and is_pure_directive(current_text, directive)
+
     # 3. Resolve the text. An explicit non-referential `text` wins, unless
     #    it is the model dumping the whole message (then mine the context).
     if not is_referential(clean) and clean:
@@ -524,8 +594,26 @@ async def resolve_source(text_arg: str, messages, files, include_assistant_histo
                 resolved = m.group(2)
         if not resolved.strip() and attached_text.strip():
             resolved, source = attached_text, "attached file"
+        if directive is not None and is_pure_directive(resolved, directive):
+            # The caller handed over the directive itself as text (the base
+            # model passed "to English" in `text`): the real source is the
+            # attached file, the current message (directive words removed),
+            # or the history. User-only history: the message being answered
+            # is a guide reply (a plain assistant message with no tool-call
+            # marker), which must not become a source.
+            current_for_text = current_text
+            span = directive[2] if len(directive) > 2 else None
+            if span and span in current_for_text:
+                current_for_text = current_for_text.replace(span, "", 1)
+            resolved, source = resolve_from_messages(
+                "",
+                messages,
+                current_idx,
+                current_for_text,
+                attached_text,
+                include_assistant_history=False,
+            )
     else:
-        current_idx, current_text = last_user_message(messages)
         # attached-file ids referenced in the current message
         if not attached_text.strip():
             ids = attached_file_ids(current_text)
@@ -538,6 +626,12 @@ async def resolve_source(text_arg: str, messages, files, include_assistant_histo
                     unreadable_files.append(fid)
             if fetched:
                 attached_text = "\n\n".join(fetched)
+        if pure_directive:
+            current_text = ""
+            # A directive follow-up answers a guide reply (plain assistant
+            # message, no tool-call marker): the source is the last USER
+            # content, never an assistant message in either mode.
+            include_assistant_history = False
         resolved, source = resolve_from_messages(
             clean,
             messages,
@@ -675,38 +769,465 @@ async def file_text_by_id(file_id: str) -> str:
 
 # ------------------------------------------------------------- languages
 
+# The languages this deployment offers. The front ends expose this as the
+# ACTIVE_LANGUAGES valve; anything outside the set is rejected with a guide
+# that names the language the user asked for.
+DEFAULT_ACTIVE_LANGUAGES = ("en", "fa", "ru", "zh")
 
-def resolve_languages(source_lang, target_lang, user, default_src, default_tgt) -> tuple:
-    """explicit args > user valves > system defaults, all lowercased.
+_LANG_DISPLAY = {
+    "en": "English",
+    "fa": "Persian",
+    "ru": "Russian",
+    "zh": "Chinese",
+    "de": "German",
+    "fr": "French",
+    "tr": "Turkish",
+    "ar": "Arabic",
+    "es": "Spanish",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "uk": "Ukrainian",
+    "hi": "Hindi",
+    "id": "Indonesian",
+    "ur": "Urdu",
+    "az": "Azerbaijani",
+    "nl": "Dutch",
+    "pl": "Polish",
+    "pt": "Portuguese",
+}
 
-    `user['valves']` arrives as a dict in tests and as an instance of the
-    front end's UserValves class in production (OpenWebUI builds it with
-    `module.UserValves(**stored)`), so both shapes are read defensively —
-    pydantic v2 models are not mappings, and `**instance` would silently
-    drop the user's valves.
+_LANG_DISPLAY_FA = {
+    "en": "انگلیسی",
+    "fa": "فارسی",
+    "ru": "روسی",
+    "zh": "چینی",
+    "de": "آلمانی",
+    "fr": "فرانسه",
+    "tr": "ترکی",
+    "ar": "عربی",
+    "es": "اسپانیایی",
+    "it": "ایتالیایی",
+    "ja": "ژاپنی",
+    "ko": "کره‌ای",
+    "uk": "اوکراینی",
+    "hi": "هندی",
+    "id": "اندونزیایی",
+    "ur": "اردو",
+    "az": "آذربایجانی",
+    "nl": "هلندی",
+    "pl": "پولیش",
+    "pt": "پرتغالی",
+}
+
+# User-facing names per language: active languages plus common inactive ones.
+# The inactive aliases exist so a guide can name the language the user actually
+# asked for ("German is not active here") instead of saying "unknown language".
+_LANG_ALIASES = {
+    "en": ("english", "انگلیسی", "انگليسي", "en"),
+    "fa": ("persian", "farsi", "فارسی", "فارسي", "fa"),
+    "ru": ("russian", "روسی", "روسي", "ru"),
+    "zh": ("chinese", "mandarin", "چینی", "چيني", "中文", "中文", "zh"),
+    "de": ("german", "آلمانی", "المانی", "de"),
+    "fr": ("french", "فرانسه", "فرانسوی", "fr"),
+    "tr": ("turkish", "ترکی", "tr"),
+    "ar": ("arabic", "عربی", "ar"),
+    "es": ("spanish", "اسپانیایی", "es"),
+    "it": ("italian", "ایتالیایی", "it"),
+    "ja": ("japanese", "ژاپنی", "ja"),
+    "ko": ("korean", "کره‌ای", "کره ای", "ko"),
+    "uk": ("ukrainian", "اوکراینی", "uk"),
+    "hi": ("hindi", "هندی", "hi"),
+    "id": ("indonesian", "اندونزیایی", "id"),
+    "ur": ("urdu", "اردو", "ur"),
+    "az": ("azerbaijani", "آذربایجانی", "az"),
+    "nl": ("dutch", "هلندی", "nl"),
+    "pl": ("polish", "پولیش", "pl"),
+    "pt": ("portuguese", "پرتغالی", "pt"),
+}
+
+_NAME_TO_CODE = {}
+for _code, _aliases in _LANG_ALIASES.items():
+    _NAME_TO_CODE[_code] = _code
+    for _alias in _aliases:
+        _NAME_TO_CODE[_alias] = _code
+        _NAME_TO_CODE[_alias.lower()] = _code
+
+_SCRIPT_LETTER = r"A-Za-z0-9\u0600-\u06FF\u0400-\u04FF\u4E00-\u9FFF"
+
+
+def _alias_pattern(alias: str) -> str:
+    """One alias with script-aware boundaries so 'fa' never matches inside
+    'failed' and 'فارسی' never inside a longer Persian word."""
+    if alias.isascii():
+        return rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])"
+    return rf"(?<![{_SCRIPT_LETTER}]){re.escape(alias)}(?![{_SCRIPT_LETTER}])"
+
+
+def _name_alt() -> str:
+    """Non-capturing alternation of every language alias; the enclosing
+    (?P<src>/ (?P<tgt> group in each regex does the capturing."""
+    return "(?:" + "|".join(
+        _alias_pattern(alias) for aliases in _LANG_ALIASES.values() for alias in aliases
+    ) + ")"
+
+
+# "English to Persian", "en->fa", "en: fa", "از انگلیسی به فارسی"
+_PAIR_DIR_RE = re.compile(
+    rf"(?P<src>{_name_alt()})\s*(?:->|→|:|ـ>|\bto\b|\binto\b|به)\s*(?:زبان\s+)?(?P<tgt>{_name_alt()})",
+    re.IGNORECASE,
+)
+# "to English", "to en", "به فارسی", "به زبان انگلیسی"
+_TGT_DIR_RE = re.compile(
+    rf"(?:\bto\b|\binto\b|(?<![{_SCRIPT_LETTER}])به)\s*(?:زبان\s+)?(?P<tgt>{_name_alt()})",
+    re.IGNORECASE,
+)
+# "from English", "از فارسی", "ازِ فارسی"
+_SRC_DIR_RE = re.compile(
+    rf"(?:\bfrom\b|(?<![{_SCRIPT_LETTER}])از(?:\u064e)?)\s*(?:زبان\s+)?(?P<src>{_name_alt()})",
+    re.IGNORECASE,
+)
+
+
+def _code_of(name_text: str) -> str:
+    return _NAME_TO_CODE.get(name_text) or _NAME_TO_CODE.get((name_text or "").lower(), "")
+
+
+def parse_active_languages(spec) -> set:
+    """'en,fa,ru,zh' -> {'en','fa','ru','zh'}. Unknown codes are kept: a
+    deployment may enable a language whose name the core does not know."""
+    if not spec:
+        return set(DEFAULT_ACTIVE_LANGUAGES)
+    codes = {
+        c.strip().lower()
+        for c in str(spec).replace(";", ",").split(",")
+        if c.strip()
+    }
+    return codes or set(DEFAULT_ACTIVE_LANGUAGES)
+
+
+def detect_language(text: str, active) -> str:
+    """Script census of `text` -> one active language code, or "unknown".
+
+    The active languages each write in a distinct Unicode block (Latin,
+    Arabic, Cyrillic, CJK), so no NLP model is needed: count the characters
+    per script; the dominant script wins, run length breaking near-ties.
+    Count (not run length) is primary because a Persian document peppered
+    with English technical terms still has far more Persian characters —
+    "transformer" (11) would otherwise out-run a 7-letter Persian word.
+    URLs are stripped first — a long ASCII link must not skew the census.
     """
-    src = (source_lang or "").strip().lower()
-    tgt = (target_lang or "").strip().lower()
+    if not text:
+        return "unknown"
+    t = re.sub(r"\bhttps?://\S+|\bwww\.\S+", " ", text)
+    stats = {}
+    prev = None
+    run = 0
+    for ch in t:
+        s = _script_of(ch)
+        if s is None:
+            prev, run = None, 0
+            continue
+        if s == prev:
+            run += 1
+        else:
+            prev, run = s, 1
+        count, longest = stats.get(s, (0, 0))
+        stats[s] = (count + 1, max(longest, run))
+    best = None
+    for script, (count, longest) in stats.items():
+        if script not in active:
+            continue
+        key = (count, longest)
+        if best is None or key > best[0]:
+            best = (key, script)
+    return best[1] if best else "unknown"
 
+
+def _script_of(char: str):
+    cp = ord(char)
+    if (
+        0x4E00 <= cp <= 0x9FFF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x20000 <= cp <= 0x2A6DF
+        or 0xF900 <= cp <= 0xFAFF
+    ):
+        return "zh"
+    if 0x0400 <= cp <= 0x04FF:
+        return "ru"
+    # Arabic block incl. Arabic-Indic digits ٠-٩ / ۰-۹ and the ZWNJ that
+    # Persian spelling requires — both are strong Persian markers.
+    if (
+        0x0600 <= cp <= 0x06FF
+        or 0x0750 <= cp <= 0x077F
+        or 0x08A0 <= cp <= 0x08FF
+        or 0xFB50 <= cp <= 0xFDFF
+        or 0xFE70 <= cp <= 0xFEFF
+        or cp == 0x200C
+    ):
+        return "fa"
+    if 0x41 <= cp <= 0x5A or 0x61 <= cp <= 0x7A or 0xC0 <= cp <= 0xFF:
+        return "en"
+    return None
+
+
+def parse_direction(text: str, active) -> dict:
+    """Explicit source/target stated in an instruction line.
+
+    Returns {"src": code|None, "tgt": code|None, "span": str|None} where
+    `span` is the matched raw text (used to tell a pure-directive message
+    from content that merely contains "to English"). Languages outside
+    `active` are returned as-is — the front ends reject them with a guide
+    that names the language.
+    """
+    t = (text or "").strip()
+    if not t:
+        return {"src": None, "tgt": None, "span": None}
+    src = tgt = None
+    spans = []
+    m = _PAIR_DIR_RE.search(t)
+    if m:
+        src = _code_of(m.group("src"))
+        tgt = _code_of(m.group("tgt"))
+        spans.append((m.start(), m.end()))
+    else:
+        ms = _SRC_DIR_RE.search(t)
+        mt = _TGT_DIR_RE.search(t)
+        if ms:
+            src = _code_of(ms.group("src"))
+            spans.append((ms.start(), ms.end()))
+        if mt:
+            tgt = _code_of(mt.group("tgt"))
+            spans.append((mt.start(), mt.end()))
+    if not spans:
+        return {"src": None, "tgt": None, "span": None}
+    start, end = min(s for s, _ in spans), max(e for _, e in spans)
+    return {"src": src, "tgt": tgt, "span": t[start:end]}
+
+
+def directive_from_message(text: str, active) -> tuple:
+    """Language directive the current user message carries, as
+    (src, tgt, span) — or (None, None, None).
+
+    Only instruction-like text is parsed, so a document that contains the
+    phrase "to English" is never hijacked:
+      - single short line (<120 chars): the whole line;
+      - multi-line message: only the first line, and only when it looks
+        like an instruction line (translate / ترجمه / ...).
+    """
+    t = strip_wrappers(text or "").strip()
+    if not t:
+        return None, None, None
+    if "\n" in t:
+        first = t.split("\n", 1)[0].strip()
+        if first and len(first) < 120 and _INSTRUCTION_LINE_RE.match(first):
+            d = parse_direction(first, active)
+            return d["src"], d["tgt"], d["span"]
+        return None, None, None
+    if len(t) < 120:
+        d = parse_direction(t, active)
+        return d["src"], d["tgt"], d["span"]
+    return None, None, None
+
+
+def is_pure_directive(text: str, directive) -> bool:
+    """True when the message is nothing but a language directive (e.g. the
+    follow-up "to English" after an ambiguous-target guide). Such a message
+    carries no text: the source comes from the attached file or history."""
+    if not directive or not (directive[0] or directive[1]):
+        return False
+    span = directive[2] if len(directive) > 2 else None
+    if not span:
+        return False
+    t = strip_wrappers(text or "").strip()
+    if "\n" in t or len(t) >= 120:
+        return False
+    rest = t.replace(span, "", 1).strip()
+    # A leading bare verb ("translate this to English") leaves only the
+    # reference behind.
+    rest = re.sub(
+        r"^(please\s+)?(translate|convert|ترجمه[^\n]{0,12})\s*",
+        "",
+        rest,
+        flags=re.IGNORECASE,
+    ).strip(" ,:،:؛؛-—–")
+    return (not rest) or is_referential(rest)
+
+
+def message_lang(text: str) -> str:
+    """Language to localize a guide in: 'fa' when the user's message
+    contains Arabic-script letters (the Persian UI), else 'en'."""
+    for ch in text or "":
+        if 0x0600 <= ord(ch) <= 0x06FF:
+            return "fa"
+    return "en"
+
+
+def _normalize_lang(value) -> str:
+    """Lowercase a language hint and map names ('english', 'فارسی') to codes."""
+    v = (value or "").strip().lower()
+    if not v:
+        return ""
+    return _NAME_TO_CODE.get(v, v)
+
+
+def _user_valve(user, name: str) -> str:
+    """Read one user valve. `user['valves']` arrives as a dict in tests and
+    as an instance of the front end's UserValves class in production
+    (OpenWebUI builds it with `module.UserValves(**stored)`), so both shapes
+    are read defensively — pydantic v2 models are not mappings, and
+    `**instance` would silently drop the user's valves."""
     user_valves = user.get("valves") if isinstance(user, dict) else None
+    if user_valves is None:
+        return ""
+    if isinstance(user_valves, dict):
+        return str(user_valves.get(name) or "")
+    return str(getattr(user_valves, name, "") or "")
 
-    def _valve(name: str) -> str:
-        if user_valves is None:
-            return ""
-        if isinstance(user_valves, dict):
-            return str(user_valves.get(name) or "")
-        return str(getattr(user_valves, name, "") or "")
+
+def resolve_direction(text, src_hint, tgt_hint, user, system_src, system_tgt, active) -> dict:
+    """Decide the final (source, target) pair.
+
+    Precedence: per-message specification (command / inline directive /
+    explicit argument) > personal valves > automatic direction (source
+    auto-detected from the text, target by the flip rule: English input
+    goes to Persian, Persian input goes to English) > system valves > a
+    guide status that asks the user.
+
+    Returns {"src", "tgt", "status", "detail"}; "status" is "ok" only when
+    both codes are final. Other statuses: "ambiguous_target" (source is
+    Russian/Chinese and no target was named), "unknown_source" (the script
+    of the text is not one of the active languages), "same_language",
+    "inactive_lang" (detail = the requested code).
+    """
+    src = _normalize_lang(src_hint) or _user_valve(user, "source_lang")
+    tgt = _normalize_lang(tgt_hint) or _user_valve(user, "target_lang")
+
+    system_src = (system_src or "").strip().lower()
+    system_tgt = (system_tgt or "").strip().lower()
+    # Configs saved before the auto-direction upgrade kept the old default
+    # pair (en, fa). It must now read as "auto", or Persian text would
+    # still be forced to an English source.
+    if (system_src, system_tgt) == ("en", "fa"):
+        system_src, system_tgt = "", ""
+
+    inactive = [c for c in (src, tgt) if c and c not in active]
+    if inactive:
+        return {"src": src, "tgt": tgt, "status": "inactive_lang", "detail": inactive[0]}
 
     if not src:
-        src = _valve("source_lang").strip().lower()
-    if not tgt:
-        tgt = _valve("target_lang").strip().lower()
+        src = system_src or detect_language(text, active)
 
-    if not src:
-        src = (default_src or "").strip().lower()
     if not tgt:
-        tgt = (default_tgt or "").strip().lower()
-    return src, tgt
+        if src in ("en", "fa"):
+            tgt = "fa" if src == "en" else "en"
+        elif src in active:
+            if system_tgt:
+                tgt = system_tgt
+            else:
+                return {"src": src, "tgt": None, "status": "ambiguous_target", "detail": src}
+        else:
+            return {"src": None, "tgt": tgt, "status": "unknown_source", "detail": None}
+
+    if src == "unknown" or src not in active:
+        return {"src": src, "tgt": tgt, "status": "unknown_source", "detail": None}
+    if src == tgt:
+        return {"src": src, "tgt": tgt, "status": "same_language", "detail": src}
+    return {"src": src, "tgt": tgt, "status": "ok", "detail": None}
+
+
+def _active_list(active) -> list:
+    ordered = [c for c in DEFAULT_ACTIVE_LANGUAGES if c in active]
+    return ordered + sorted(c for c in active if c not in ordered)
+
+
+def _lang_name(code: str, lang: str) -> str:
+    table = _LANG_DISPLAY_FA if lang == "fa" else _LANG_DISPLAY
+    return table.get(code, code)
+
+
+def _active_names(active, lang: str) -> str:
+    return ", ".join(f"{_lang_name(c, lang)} ({c})" for c in _active_list(active))
+
+
+def guide_text(status, detail, lang, active) -> str:
+    """The user-facing guide for a failed/ambiguous direction, in `lang`
+    ('en' or 'fa'). Shown verbatim: pipe replies are this string, the tool
+    returns it for the base model to relay word for word."""
+    if lang == "fa":
+        if status == "ambiguous_target":
+            return (
+                f"متن پیدا شد و زبان مبدأ «{_lang_name(detail, 'fa')}» تشخیص داده شد. "
+                f"لطفاً زبان مقصد را انتخاب کنید.\n\n"
+                f"زبان‌های فعال: {_active_names(active, 'fa')}\n\n"
+                "کافی است فقط مقصد را بنویسید — نیازی به فرستادن دوبارهٔ متن نیست:\n"
+                "«به انگلیسی» · «به فارسی» · «به روسی» · «به چینی»\n\n"
+                "یا جفت کامل: «از انگلیسی به روسی» · «از فارسی به انگلیسی» · "
+                "یا دستور: /translate en fa <متن>"
+            )
+        if status == "unknown_source":
+            return (
+                "زبان مبدأ متن را با اطمینان تشخیص نمی‌دهم. لطفاً آن را نام ببرید: "
+                "«از انگلیسی» / «از روسی» / …\n\n"
+                f"یا جفت کامل: «از انگلیسی به فارسی» یا دستور: /translate en fa <متن>\n\n"
+                f"زبان‌های فعال: {_active_names(active, 'fa')}"
+            )
+        if status == "same_language":
+            return (
+                f"متن از پیش {_lang_name(detail, 'fa')} است — مبدأ و مقصد یکسان می‌شود. "
+                "یک مقصد دیگر انتخاب کنید (مثلاً «به انگلیسی» یا «به روسی»)."
+            )
+        if status == "inactive_lang":
+            return (
+                f"{_lang_name(detail, 'fa')} ({detail}) در این سامانه فعال نیست. "
+                f"زبان‌های فعال: {_active_names(active, 'fa')}. "
+                "برای فعال‌سازی آن با مدیر سامانه تماس بگیرید (تنظیم ACTIVE_LANGUAGES)."
+            )
+        return (
+            "متنی برای ترجمه پیدا نشد. سند را پیوست کنید (حالت بارگذاری "
+            "'Using Entire Document') یا متن را مستقیم بفرستید — هر پیامی به "
+            "این مترجم فرستاده می‌شود، درخواست ترجمه است.\n\n"
+            "برای تعیین زبان: مقصد را بنویسید («به انگلیسی»، «به فارسی»، «به روسی»، "
+            "«به چینی») یا جفت («از انگلیسی به روسی»، «از فارسی به انگلیسی») "
+            "یا دستور: /translate en fa <متن>"
+        )
+    if status == "ambiguous_target":
+        return (
+            f"I found the text and detected its source language as {_lang_name(detail, 'en')}. "
+            "Please choose the target language.\n\n"
+            f"Active languages: {_active_names(active, 'en')}\n\n"
+            "Just reply with the target — no need to send the text again:\n"
+            '"to English" · "to Persian" · "to Russian" · "to Chinese"\n\n'
+            'Or a full pair: "English to Russian" · "from Persian to English" · '
+            'or the command: /translate en fa <text>'
+        )
+    if status == "unknown_source":
+        return (
+            'I could not reliably detect the source language of the text. Please '
+            'name it: "from English" / "from Russian" / ...\n\n'
+            'Or a full pair: "English to Persian" or the command: /translate en fa <text>\n\n'
+            f"Active languages: {_active_names(active, 'en')}"
+        )
+    if status == "same_language":
+        return (
+            f"The text is already in {_lang_name(detail, 'en')} — source and target "
+            'would be the same. Choose a different target (e.g. "to Persian" or '
+            '"to Russian").'
+        )
+    if status == "inactive_lang":
+        return (
+            f"{_lang_name(detail, 'en')} ({detail}) is not an active language in "
+            f"this deployment. Active languages: {_active_names(active, 'en')}. "
+            "Ask the administrator to add it (ACTIVE_LANGUAGES setting)."
+        )
+    return (
+        'Nothing to translate. Attach a document (upload mode "Using Entire '
+        'Document") or paste the text directly — every message sent to this '
+        'translator is a translation request.\n\n'
+        'To set the languages: name the target ("to English", "to Persian", '
+        '"to Russian", "to Chinese"), a pair ("English to Russian", '
+        '"from Persian to English"), or the command: /translate en fa <text>'
+    )
 
 
 # ----------------------------------------------------------------- client
@@ -939,13 +1460,29 @@ class Tools:
             default="model",
             description="Model identifier served by vLLM",
         )
+        ACTIVE_LANGUAGES: str = Field(
+            default="en,fa,ru,zh",
+            description=(
+                "Comma-separated ISO codes accepted as source/target "
+                "(e.g. 'en,fa,ru,zh'). Requested languages outside the set "
+                "are rejected with a guide; add codes here to enable more."
+            ),
+        )
         DEFAULT_SOURCE_LANG: str = Field(
-            default="en",
-            description="Default source language ISO code (e.g. en, fa, de, fr, ru)",
+            default="",
+            description=(
+                "Force this source language code instead of auto-detecting it "
+                "from the text (blank = auto-detect)"
+            ),
         )
         DEFAULT_TARGET_LANG: str = Field(
-            default="fa",
-            description="Default target language ISO code (e.g. fa, en, de, fr, ru)",
+            default="",
+            description=(
+                "Fallback target when the user names none and the auto "
+                "direction (English input→Persian, Persian input→English) does "
+                "not apply — e.g. Russian or Chinese input (blank = ask the "
+                "user with a guide)"
+            ),
         )
         MAX_NEW_TOKENS: int = Field(
             default=512,
@@ -979,11 +1516,11 @@ class Tools:
     class UserValves(BaseModel):
         source_lang: str = Field(
             default="",
-            description="Personal default source language code (leave blank for system default)",
+            description="Personal source language code (blank = auto-detect from the text)",
         )
         target_lang: str = Field(
             default="",
-            description="Personal default target language code (leave blank for system default)",
+            description="Personal target language code (blank = auto: English input→Persian, Persian input→English)",
         )
 
     def __init__(self):
@@ -1005,25 +1542,59 @@ class Tools:
         __event_emitter__: Optional[Callable[[dict], Any]] = None,
     ) -> str:
         """
-        Translates text, documents, or conversation context using finetuned TranslateGemma 27B. ALWAYS translate the ENTIRE content — never a summary or partial excerpt, and never ask the user whether to translate all or part. A file/document attached with no instruction is a complete request to translate it in full (default target: Persian).
+        Translates text, documents, or conversation context using finetuned TranslateGemma 27B. ALWAYS translate the ENTIRE content — never a summary or partial excerpt, and never ask the user whether to translate all or part. A file/document attached with no instruction is a complete request to translate it in full (target auto: Persian for English input, English for Persian input).
 
-        :param text: Text to translate. For uploaded files and references like 'this' or 'the above', leave it empty or pass 'this' — the tool locates the document/message itself. Pass inline/pasted text here verbatim. `/translate [src] [tgt] ...` is also accepted.
-        :param source_lang: Source language code (e.g. 'en', 'fa', 'de', 'fr', 'ru').
-        :param target_lang: Target language code (e.g. 'fa', 'en', 'de', 'fr', 'ru').
+        Languages are decided deterministically: explicit source_lang/target_lang > a /translate command in the message > direction words in the user's message ("to English", "به فارسی", "English to Russian") > the user's personal valves > auto (source detected from the text, target flipped en→fa / fa→en). When the direction cannot be decided (e.g. Russian or Chinese input with no target) or the requested language is not active, the tool returns a GUIDE — a short bilingual-UX instruction for the user. Relay a guide VERBATIM, word for word, in its original language, and stop; never answer the guide yourself.
+
+        :param text: Text to translate. For uploaded files and references like 'this' or 'the above', leave it empty or pass 'this' — the tool locates the document/message itself. Pass inline/pasted text here verbatim. `/translate [src] [tgt] ...` and `/translate <code> ...` are also accepted.
+        :param source_lang: Source language code or name (e.g. 'en', 'fa', 'russian').
+        :param target_lang: Target language code or name (e.g. 'fa', 'en', 'persian').
         :param split_sentences: Whether to chunk long documents structure-preservingly (blocks/lines/sentences) for concurrent batching.
-        :return: Translated text. Every successful translation is attached to the chat as a downloadable file (ALWAYS_ATTACH_FILE valve). Translations longer than the RELAY_MAX_CHARS valve are returned to the model as a short acknowledgement (the attached file carries the content) instead of the full text.
+        :return: Translated text, or a guide to relay verbatim when the direction is missing/ambiguous/inactive. Every successful translation is attached to the chat as a downloadable file (ALWAYS_ATTACH_FILE valve). Translations longer than the RELAY_MAX_CHARS valve are returned to the model as a short acknowledgement (the attached file carries the content) instead of the full text.
         """
         # 1-3. Deterministic source resolution (files, context blocks, message
         #      text, history) — never the system prompt, never a prior relay.
-        info = await resolve_source(text, __messages__, __files__)
+        # Direction words ("to English", "به فارسی") in the current message
+        # are passed to the resolver so a bare follow-up ("to English") picks
+        # up the text from the file/history instead of translating the words.
+        _, current_text = last_user_message(__messages__)
+        active = parse_active_languages(self.valves.ACTIVE_LANGUAGES)
+        directive = directive_from_message(current_text, active)
+        if not (directive[0] or directive[1]):
+            # The model may forward the user's language words themselves as
+            # `text` (e.g. "to German") — parse them there too.
+            alt = directive_from_message(text or "", active)
+            if alt[0] or alt[1]:
+                directive = alt
+        info = await resolve_source(text, __messages__, __files__, directive=directive)
         file_names = info["file_names"]
         unreadable_files = info["unreadable_files"]
         if info["cmd_src"]:
             source_lang = info["cmd_src"]
         if info["cmd_tgt"]:
             target_lang = info["cmd_tgt"]
+        if not source_lang and directive and directive[0]:
+            source_lang = directive[0]
+        if not target_lang and directive and directive[1]:
+            target_lang = directive[1]
 
         resolved = info["text"]
+
+        # Direction: explicit args > /translate command > inline directive >
+        # user valves > auto (source detected; target flipped en→fa / fa→en)
+        # > system fallback > a localized guide. Resolved on `resolved or ""`
+        # so a bare language message ("to German") gets the inactive-language
+        # guide even when there is no text yet.
+        direction = resolve_direction(
+            resolved or "",
+            source_lang,
+            target_lang,
+            __user__,
+            self.valves.DEFAULT_SOURCE_LANG,
+            self.valves.DEFAULT_TARGET_LANG,
+            active,
+        )
+
         if not resolved:
             if unreadable_files:
                 names = ", ".join(unreadable_files[:3])
@@ -1034,11 +1605,12 @@ class Tools:
                     "'Using Entire Document' upload mode (Settings → Interface → "
                     "File → Default Upload Mode) so the full text is available."
                 )
-            return (
-                "Error: No text or file content found to translate. "
-                "Upload a file (with full-context upload mode), paste the text, "
-                "or point at a specific earlier message."
-            )
+            if direction["status"] == "inactive_lang":
+                return guide_text(
+                    "inactive_lang", direction["detail"],
+                    message_lang(current_text), active,
+                )
+            return guide_text("no_text", None, message_lang(current_text), active)
 
         # OCR markdown and scraped pages carry non-translatable payloads
         # (base64 image data, HTML). Translating them produces garbage and
@@ -1051,13 +1623,12 @@ class Tools:
                 "binary data, or markup). Nothing was sent to the translator."
             )
 
-        src, tgt = resolve_languages(
-            source_lang,
-            target_lang,
-            __user__,
-            self.valves.DEFAULT_SOURCE_LANG,
-            self.valves.DEFAULT_TARGET_LANG,
-        )
+        if direction["status"] != "ok":
+            return guide_text(
+                direction["status"], direction["detail"],
+                message_lang(current_text), active,
+            )
+        src, tgt = direction["src"], direction["tgt"]
 
         if split_sentences is None:
             split_sentences = len(resolved) > 250 or "\n" in resolved
@@ -1184,10 +1755,20 @@ tool+model for chat):
 2. Type: it auto-detects the `Pipe` class. Paste the code below (identical
    to `scripts/openwebui_pipe.py`, generated by `scripts/build_deployables.py`).
 3. Save. The pipe shows up in the model list; select it for document
-   translation chats. `/translate [src] [tgt] ...` still overrides the
-   languages; per-user language valves work as with the tool.
+   translation chats.
 
-Valves: the tool's gateway/language/timeout valves (same defaults) plus
+**Languages** (v1.1.0): the pipe decides the direction itself, exactly like
+the tool — source auto-detected, target flipped en→fa / fa→en, direction
+words in English or Persian ("to English", "به فارسی", "English to Russian",
+`/translate [src] [tgt] ...`, `/translate <code> ...`) honored, and a
+**localized guide** as the reply whenever the direction is missing or
+ambiguous (Russian/Chinese input with no target, undetectable source,
+source==target, inactive language). The guide is stateless: the user answers
+with just the target ("to English") and the pipe re-resolves the same text
+from the file or the conversation history — no re-paste, no re-upload.
+
+Valves: the tool's gateway/language/timeout valves (same defaults —
+`ACTIVE_LANGUAGES`, `DEFAULT_SOURCE_LANG`, `DEFAULT_TARGET_LANG`) plus
 `ATTACH_FILE` (default on — the translation is always part of the reply;
 the file is a convenience copy). The pipe has no `RELAY_MAX_CHARS`: there is
 no base model to protect.
@@ -1198,8 +1779,8 @@ and paste (identical to `scripts/openwebui_pipe.py`):
 """
 title: TranslateGemma Translation Pipe (Deterministic)
 author: TranslateGemma Team
-description: Select this pipe as the model and every message becomes a translation request. Files, pasted text, and references like "translate this" are resolved deterministically, the document never touches a chat LLM (no context overflow, no chatty replies, nothing re-emitted), the full structured translation is streamed back as the reply, and it is attached as a downloadable file.
-version: 1.0.1
+description: Select this pipe as the model and every message becomes a translation request. Files, pasted text, and references like "translate this" are resolved deterministically, the document never touches a chat LLM (no context overflow, no chatty replies, nothing re-emitted), the full structured translation is streamed back as the reply, and it is attached as a downloadable file. Languages: the source is auto-detected (English→Persian, Persian→English by default); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian") and the pipe guides them — in their language — whenever the direction is missing or ambiguous.
+version: 1.1.0
 license: MIT
 requirements: requests, pydantic
 """
@@ -1229,16 +1810,24 @@ import requests
 __all__ = [
     "TEXT_LIKE_EXT",
     "TranslationClient",
+    "DEFAULT_ACTIVE_LANGUAGES",
     "attached_file_ids",
     "context_blocks",
     "current_remainder",
+    "detect_language",
+    "directive_from_message",
     "file_text",
     "file_text_by_id",
+    "guide_text",
+    "is_pure_directive",
     "is_referential",
     "last_user_message",
+    "message_lang",
     "msg_text",
+    "parse_active_languages",
     "parse_command",
-    "resolve_languages",
+    "parse_direction",
+    "resolve_direction",
     "resolve_source",
     "sanitize_document",
     "store_translation_file",
@@ -1402,22 +1991,67 @@ def is_referential(text: str) -> bool:
     return any(clean.startswith(prefix) for prefix in _REFERENCE_PREFIXES) and len(clean) < 30
 
 
+def _code_token(token: str):
+    """Map a command token to a language code: known codes and names map to
+    their code, region-form codes ('pt-br') pass through as-is (the active
+    set rejects them with a guide later), content words map to None."""
+    t = (token or "").lower()
+    if not t:
+        return None
+    if t in _NAME_TO_CODE:
+        return _NAME_TO_CODE[t]
+    if re.fullmatch(r"[a-z]{2,3}-[a-z0-9]{1,8}", t):
+        return t
+    return None
+
+
+def _is_bare_code(token: str) -> bool:
+    """True for short ISO-style codes ('fa', 'pt-br') — never for full names
+    or content words. Only such codes may stand bare as the one-slot command
+    form ('/translate fa <text>'), so 'chinese food recipes' is never
+    swallowed as a target; names may still appear in the pair form."""
+    t = (token or "").lower()
+    if re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{1,8})?", t) is None:
+        return False
+    return _code_token(token) is not None
+
+
 def parse_command(text: str) -> tuple:
-    """Split a /translate command into (body, source_lang, target_lang)."""
+    """Split a /translate command into (body, source_lang, target_lang).
+
+    Forms:
+      /translate <src->|src:|src tgt> <body>   explicit pair (codes or names)
+      /translate <code> <body>                 one ISO code = the target only
+      /translate <body>                        languages resolved automatically
+    Only known languages count as language slots, so content that merely
+    starts with a word like "chinese" is never mistaken for a pair.
+    """
     clean = (text or "").strip()
+    if not clean.lower().startswith("/translate"):
+        return clean, None, None
+    rest = clean[len("/translate"):].strip()
+    if not rest:
+        return "", None, None
     m = re.match(
-        r"^/translate\s+([a-zA-Z]{2,5}(?:-[a-zA-Z0-9]+)?)"
-        r"(?:->|:|\s+)"
-        r"([a-zA-Z]{2,5}(?:-[a-zA-Z0-9]+)?)\s+(.+)$",
-        clean,
+        r"^(?P<src>[A-Za-z]{2,8}(?:-[A-Za-z0-9]+)?)\s*(?:->|→|:)\s*"
+        r"(?P<tgt>[A-Za-z0-9]{2,8}(?:-[A-Za-z0-9]+)?)\s+(?P<body>.+)$",
+        rest,
         re.DOTALL | re.IGNORECASE,
     )
     if m:
-        return m.group(3).strip(), m.group(1).lower(), m.group(2).lower()
-    m = re.match(r"^/translate\s+(.+)$", clean, re.DOTALL | re.IGNORECASE)
-    if m:
-        return m.group(1).strip(), None, None
-    return clean, None, None
+        return m.group("body").strip(), m.group("src").lower(), m.group("tgt").lower()
+    tokens = rest.split(None, 2)
+    c1 = _code_token(tokens[0])
+    if len(tokens) >= 2:
+        c2 = _code_token(tokens[1])
+        if c1 and c2:
+            body = tokens[2].strip() if len(tokens) > 2 else ""
+            return body, c1, c2
+        if _is_bare_code(tokens[0]) and c2 is None:
+            return rest[len(tokens[0]):].strip(), None, c1
+    elif c1:
+        return "", None, c1
+    return rest, None, None
 
 
 def current_remainder(current_text: str, reference: str) -> str:
@@ -1562,13 +2196,25 @@ def resolve_from_messages(
     return "", ""
 
 
-async def resolve_source(text_arg: str, messages, files, include_assistant_history: bool = True) -> dict:
+async def resolve_source(
+    text_arg: str,
+    messages,
+    files,
+    include_assistant_history: bool = True,
+    directive=None,
+) -> dict:
     """The full source-resolution pipeline shared by the tool and the pipe.
 
     `text_arg` is the tool's `text` argument, or "" for the pipe (which
-    always resolves from the conversation itself). Returns a dict with
-    'text', 'source', 'file_names', 'unreadable_files', 'cmd_src',
-    'cmd_tgt'.
+    always resolves from the conversation itself). `directive` is the
+    (src, tgt, span) triple from directive_from_message — explicit language
+    words the current message carries outside any /translate command. A
+    message that is nothing but a directive ("to English", "به فارسی")
+    carries no text of its own: its source resolves from the attached file
+    or the history, never from the directive itself.
+
+    Returns a dict with 'text', 'source', 'file_names', 'unreadable_files',
+    'cmd_src', 'cmd_tgt'.
     """
     # 1. Attached files on the CURRENT message (full text, no viewer caps).
     file_parts = []
@@ -1591,6 +2237,9 @@ async def resolve_source(text_arg: str, messages, files, include_assistant_histo
     # 2. Parse /translate command for language overrides.
     clean, cmd_src, cmd_tgt = parse_command(text_arg)
 
+    current_idx, current_text = last_user_message(messages)
+    pure_directive = directive is not None and is_pure_directive(current_text, directive)
+
     # 3. Resolve the text. An explicit non-referential `text` wins, unless
     #    it is the model dumping the whole message (then mine the context).
     if not is_referential(clean) and clean:
@@ -1608,8 +2257,26 @@ async def resolve_source(text_arg: str, messages, files, include_assistant_histo
                 resolved = m.group(2)
         if not resolved.strip() and attached_text.strip():
             resolved, source = attached_text, "attached file"
+        if directive is not None and is_pure_directive(resolved, directive):
+            # The caller handed over the directive itself as text (the base
+            # model passed "to English" in `text`): the real source is the
+            # attached file, the current message (directive words removed),
+            # or the history. User-only history: the message being answered
+            # is a guide reply (a plain assistant message with no tool-call
+            # marker), which must not become a source.
+            current_for_text = current_text
+            span = directive[2] if len(directive) > 2 else None
+            if span and span in current_for_text:
+                current_for_text = current_for_text.replace(span, "", 1)
+            resolved, source = resolve_from_messages(
+                "",
+                messages,
+                current_idx,
+                current_for_text,
+                attached_text,
+                include_assistant_history=False,
+            )
     else:
-        current_idx, current_text = last_user_message(messages)
         # attached-file ids referenced in the current message
         if not attached_text.strip():
             ids = attached_file_ids(current_text)
@@ -1622,6 +2289,12 @@ async def resolve_source(text_arg: str, messages, files, include_assistant_histo
                     unreadable_files.append(fid)
             if fetched:
                 attached_text = "\n\n".join(fetched)
+        if pure_directive:
+            current_text = ""
+            # A directive follow-up answers a guide reply (plain assistant
+            # message, no tool-call marker): the source is the last USER
+            # content, never an assistant message in either mode.
+            include_assistant_history = False
         resolved, source = resolve_from_messages(
             clean,
             messages,
@@ -1759,38 +2432,465 @@ async def file_text_by_id(file_id: str) -> str:
 
 # ------------------------------------------------------------- languages
 
+# The languages this deployment offers. The front ends expose this as the
+# ACTIVE_LANGUAGES valve; anything outside the set is rejected with a guide
+# that names the language the user asked for.
+DEFAULT_ACTIVE_LANGUAGES = ("en", "fa", "ru", "zh")
 
-def resolve_languages(source_lang, target_lang, user, default_src, default_tgt) -> tuple:
-    """explicit args > user valves > system defaults, all lowercased.
+_LANG_DISPLAY = {
+    "en": "English",
+    "fa": "Persian",
+    "ru": "Russian",
+    "zh": "Chinese",
+    "de": "German",
+    "fr": "French",
+    "tr": "Turkish",
+    "ar": "Arabic",
+    "es": "Spanish",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "uk": "Ukrainian",
+    "hi": "Hindi",
+    "id": "Indonesian",
+    "ur": "Urdu",
+    "az": "Azerbaijani",
+    "nl": "Dutch",
+    "pl": "Polish",
+    "pt": "Portuguese",
+}
 
-    `user['valves']` arrives as a dict in tests and as an instance of the
-    front end's UserValves class in production (OpenWebUI builds it with
-    `module.UserValves(**stored)`), so both shapes are read defensively —
-    pydantic v2 models are not mappings, and `**instance` would silently
-    drop the user's valves.
+_LANG_DISPLAY_FA = {
+    "en": "انگلیسی",
+    "fa": "فارسی",
+    "ru": "روسی",
+    "zh": "چینی",
+    "de": "آلمانی",
+    "fr": "فرانسه",
+    "tr": "ترکی",
+    "ar": "عربی",
+    "es": "اسپانیایی",
+    "it": "ایتالیایی",
+    "ja": "ژاپنی",
+    "ko": "کره‌ای",
+    "uk": "اوکراینی",
+    "hi": "هندی",
+    "id": "اندونزیایی",
+    "ur": "اردو",
+    "az": "آذربایجانی",
+    "nl": "هلندی",
+    "pl": "پولیش",
+    "pt": "پرتغالی",
+}
+
+# User-facing names per language: active languages plus common inactive ones.
+# The inactive aliases exist so a guide can name the language the user actually
+# asked for ("German is not active here") instead of saying "unknown language".
+_LANG_ALIASES = {
+    "en": ("english", "انگلیسی", "انگليسي", "en"),
+    "fa": ("persian", "farsi", "فارسی", "فارسي", "fa"),
+    "ru": ("russian", "روسی", "روسي", "ru"),
+    "zh": ("chinese", "mandarin", "چینی", "چيني", "中文", "中文", "zh"),
+    "de": ("german", "آلمانی", "المانی", "de"),
+    "fr": ("french", "فرانسه", "فرانسوی", "fr"),
+    "tr": ("turkish", "ترکی", "tr"),
+    "ar": ("arabic", "عربی", "ar"),
+    "es": ("spanish", "اسپانیایی", "es"),
+    "it": ("italian", "ایتالیایی", "it"),
+    "ja": ("japanese", "ژاپنی", "ja"),
+    "ko": ("korean", "کره‌ای", "کره ای", "ko"),
+    "uk": ("ukrainian", "اوکراینی", "uk"),
+    "hi": ("hindi", "هندی", "hi"),
+    "id": ("indonesian", "اندونزیایی", "id"),
+    "ur": ("urdu", "اردو", "ur"),
+    "az": ("azerbaijani", "آذربایجانی", "az"),
+    "nl": ("dutch", "هلندی", "nl"),
+    "pl": ("polish", "پولیش", "pl"),
+    "pt": ("portuguese", "پرتغالی", "pt"),
+}
+
+_NAME_TO_CODE = {}
+for _code, _aliases in _LANG_ALIASES.items():
+    _NAME_TO_CODE[_code] = _code
+    for _alias in _aliases:
+        _NAME_TO_CODE[_alias] = _code
+        _NAME_TO_CODE[_alias.lower()] = _code
+
+_SCRIPT_LETTER = r"A-Za-z0-9\u0600-\u06FF\u0400-\u04FF\u4E00-\u9FFF"
+
+
+def _alias_pattern(alias: str) -> str:
+    """One alias with script-aware boundaries so 'fa' never matches inside
+    'failed' and 'فارسی' never inside a longer Persian word."""
+    if alias.isascii():
+        return rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])"
+    return rf"(?<![{_SCRIPT_LETTER}]){re.escape(alias)}(?![{_SCRIPT_LETTER}])"
+
+
+def _name_alt() -> str:
+    """Non-capturing alternation of every language alias; the enclosing
+    (?P<src>/ (?P<tgt> group in each regex does the capturing."""
+    return "(?:" + "|".join(
+        _alias_pattern(alias) for aliases in _LANG_ALIASES.values() for alias in aliases
+    ) + ")"
+
+
+# "English to Persian", "en->fa", "en: fa", "از انگلیسی به فارسی"
+_PAIR_DIR_RE = re.compile(
+    rf"(?P<src>{_name_alt()})\s*(?:->|→|:|ـ>|\bto\b|\binto\b|به)\s*(?:زبان\s+)?(?P<tgt>{_name_alt()})",
+    re.IGNORECASE,
+)
+# "to English", "to en", "به فارسی", "به زبان انگلیسی"
+_TGT_DIR_RE = re.compile(
+    rf"(?:\bto\b|\binto\b|(?<![{_SCRIPT_LETTER}])به)\s*(?:زبان\s+)?(?P<tgt>{_name_alt()})",
+    re.IGNORECASE,
+)
+# "from English", "از فارسی", "ازِ فارسی"
+_SRC_DIR_RE = re.compile(
+    rf"(?:\bfrom\b|(?<![{_SCRIPT_LETTER}])از(?:\u064e)?)\s*(?:زبان\s+)?(?P<src>{_name_alt()})",
+    re.IGNORECASE,
+)
+
+
+def _code_of(name_text: str) -> str:
+    return _NAME_TO_CODE.get(name_text) or _NAME_TO_CODE.get((name_text or "").lower(), "")
+
+
+def parse_active_languages(spec) -> set:
+    """'en,fa,ru,zh' -> {'en','fa','ru','zh'}. Unknown codes are kept: a
+    deployment may enable a language whose name the core does not know."""
+    if not spec:
+        return set(DEFAULT_ACTIVE_LANGUAGES)
+    codes = {
+        c.strip().lower()
+        for c in str(spec).replace(";", ",").split(",")
+        if c.strip()
+    }
+    return codes or set(DEFAULT_ACTIVE_LANGUAGES)
+
+
+def detect_language(text: str, active) -> str:
+    """Script census of `text` -> one active language code, or "unknown".
+
+    The active languages each write in a distinct Unicode block (Latin,
+    Arabic, Cyrillic, CJK), so no NLP model is needed: count the characters
+    per script; the dominant script wins, run length breaking near-ties.
+    Count (not run length) is primary because a Persian document peppered
+    with English technical terms still has far more Persian characters —
+    "transformer" (11) would otherwise out-run a 7-letter Persian word.
+    URLs are stripped first — a long ASCII link must not skew the census.
     """
-    src = (source_lang or "").strip().lower()
-    tgt = (target_lang or "").strip().lower()
+    if not text:
+        return "unknown"
+    t = re.sub(r"\bhttps?://\S+|\bwww\.\S+", " ", text)
+    stats = {}
+    prev = None
+    run = 0
+    for ch in t:
+        s = _script_of(ch)
+        if s is None:
+            prev, run = None, 0
+            continue
+        if s == prev:
+            run += 1
+        else:
+            prev, run = s, 1
+        count, longest = stats.get(s, (0, 0))
+        stats[s] = (count + 1, max(longest, run))
+    best = None
+    for script, (count, longest) in stats.items():
+        if script not in active:
+            continue
+        key = (count, longest)
+        if best is None or key > best[0]:
+            best = (key, script)
+    return best[1] if best else "unknown"
 
+
+def _script_of(char: str):
+    cp = ord(char)
+    if (
+        0x4E00 <= cp <= 0x9FFF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x20000 <= cp <= 0x2A6DF
+        or 0xF900 <= cp <= 0xFAFF
+    ):
+        return "zh"
+    if 0x0400 <= cp <= 0x04FF:
+        return "ru"
+    # Arabic block incl. Arabic-Indic digits ٠-٩ / ۰-۹ and the ZWNJ that
+    # Persian spelling requires — both are strong Persian markers.
+    if (
+        0x0600 <= cp <= 0x06FF
+        or 0x0750 <= cp <= 0x077F
+        or 0x08A0 <= cp <= 0x08FF
+        or 0xFB50 <= cp <= 0xFDFF
+        or 0xFE70 <= cp <= 0xFEFF
+        or cp == 0x200C
+    ):
+        return "fa"
+    if 0x41 <= cp <= 0x5A or 0x61 <= cp <= 0x7A or 0xC0 <= cp <= 0xFF:
+        return "en"
+    return None
+
+
+def parse_direction(text: str, active) -> dict:
+    """Explicit source/target stated in an instruction line.
+
+    Returns {"src": code|None, "tgt": code|None, "span": str|None} where
+    `span` is the matched raw text (used to tell a pure-directive message
+    from content that merely contains "to English"). Languages outside
+    `active` are returned as-is — the front ends reject them with a guide
+    that names the language.
+    """
+    t = (text or "").strip()
+    if not t:
+        return {"src": None, "tgt": None, "span": None}
+    src = tgt = None
+    spans = []
+    m = _PAIR_DIR_RE.search(t)
+    if m:
+        src = _code_of(m.group("src"))
+        tgt = _code_of(m.group("tgt"))
+        spans.append((m.start(), m.end()))
+    else:
+        ms = _SRC_DIR_RE.search(t)
+        mt = _TGT_DIR_RE.search(t)
+        if ms:
+            src = _code_of(ms.group("src"))
+            spans.append((ms.start(), ms.end()))
+        if mt:
+            tgt = _code_of(mt.group("tgt"))
+            spans.append((mt.start(), mt.end()))
+    if not spans:
+        return {"src": None, "tgt": None, "span": None}
+    start, end = min(s for s, _ in spans), max(e for _, e in spans)
+    return {"src": src, "tgt": tgt, "span": t[start:end]}
+
+
+def directive_from_message(text: str, active) -> tuple:
+    """Language directive the current user message carries, as
+    (src, tgt, span) — or (None, None, None).
+
+    Only instruction-like text is parsed, so a document that contains the
+    phrase "to English" is never hijacked:
+      - single short line (<120 chars): the whole line;
+      - multi-line message: only the first line, and only when it looks
+        like an instruction line (translate / ترجمه / ...).
+    """
+    t = strip_wrappers(text or "").strip()
+    if not t:
+        return None, None, None
+    if "\n" in t:
+        first = t.split("\n", 1)[0].strip()
+        if first and len(first) < 120 and _INSTRUCTION_LINE_RE.match(first):
+            d = parse_direction(first, active)
+            return d["src"], d["tgt"], d["span"]
+        return None, None, None
+    if len(t) < 120:
+        d = parse_direction(t, active)
+        return d["src"], d["tgt"], d["span"]
+    return None, None, None
+
+
+def is_pure_directive(text: str, directive) -> bool:
+    """True when the message is nothing but a language directive (e.g. the
+    follow-up "to English" after an ambiguous-target guide). Such a message
+    carries no text: the source comes from the attached file or history."""
+    if not directive or not (directive[0] or directive[1]):
+        return False
+    span = directive[2] if len(directive) > 2 else None
+    if not span:
+        return False
+    t = strip_wrappers(text or "").strip()
+    if "\n" in t or len(t) >= 120:
+        return False
+    rest = t.replace(span, "", 1).strip()
+    # A leading bare verb ("translate this to English") leaves only the
+    # reference behind.
+    rest = re.sub(
+        r"^(please\s+)?(translate|convert|ترجمه[^\n]{0,12})\s*",
+        "",
+        rest,
+        flags=re.IGNORECASE,
+    ).strip(" ,:،:؛؛-—–")
+    return (not rest) or is_referential(rest)
+
+
+def message_lang(text: str) -> str:
+    """Language to localize a guide in: 'fa' when the user's message
+    contains Arabic-script letters (the Persian UI), else 'en'."""
+    for ch in text or "":
+        if 0x0600 <= ord(ch) <= 0x06FF:
+            return "fa"
+    return "en"
+
+
+def _normalize_lang(value) -> str:
+    """Lowercase a language hint and map names ('english', 'فارسی') to codes."""
+    v = (value or "").strip().lower()
+    if not v:
+        return ""
+    return _NAME_TO_CODE.get(v, v)
+
+
+def _user_valve(user, name: str) -> str:
+    """Read one user valve. `user['valves']` arrives as a dict in tests and
+    as an instance of the front end's UserValves class in production
+    (OpenWebUI builds it with `module.UserValves(**stored)`), so both shapes
+    are read defensively — pydantic v2 models are not mappings, and
+    `**instance` would silently drop the user's valves."""
     user_valves = user.get("valves") if isinstance(user, dict) else None
+    if user_valves is None:
+        return ""
+    if isinstance(user_valves, dict):
+        return str(user_valves.get(name) or "")
+    return str(getattr(user_valves, name, "") or "")
 
-    def _valve(name: str) -> str:
-        if user_valves is None:
-            return ""
-        if isinstance(user_valves, dict):
-            return str(user_valves.get(name) or "")
-        return str(getattr(user_valves, name, "") or "")
+
+def resolve_direction(text, src_hint, tgt_hint, user, system_src, system_tgt, active) -> dict:
+    """Decide the final (source, target) pair.
+
+    Precedence: per-message specification (command / inline directive /
+    explicit argument) > personal valves > automatic direction (source
+    auto-detected from the text, target by the flip rule: English input
+    goes to Persian, Persian input goes to English) > system valves > a
+    guide status that asks the user.
+
+    Returns {"src", "tgt", "status", "detail"}; "status" is "ok" only when
+    both codes are final. Other statuses: "ambiguous_target" (source is
+    Russian/Chinese and no target was named), "unknown_source" (the script
+    of the text is not one of the active languages), "same_language",
+    "inactive_lang" (detail = the requested code).
+    """
+    src = _normalize_lang(src_hint) or _user_valve(user, "source_lang")
+    tgt = _normalize_lang(tgt_hint) or _user_valve(user, "target_lang")
+
+    system_src = (system_src or "").strip().lower()
+    system_tgt = (system_tgt or "").strip().lower()
+    # Configs saved before the auto-direction upgrade kept the old default
+    # pair (en, fa). It must now read as "auto", or Persian text would
+    # still be forced to an English source.
+    if (system_src, system_tgt) == ("en", "fa"):
+        system_src, system_tgt = "", ""
+
+    inactive = [c for c in (src, tgt) if c and c not in active]
+    if inactive:
+        return {"src": src, "tgt": tgt, "status": "inactive_lang", "detail": inactive[0]}
 
     if not src:
-        src = _valve("source_lang").strip().lower()
-    if not tgt:
-        tgt = _valve("target_lang").strip().lower()
+        src = system_src or detect_language(text, active)
 
-    if not src:
-        src = (default_src or "").strip().lower()
     if not tgt:
-        tgt = (default_tgt or "").strip().lower()
-    return src, tgt
+        if src in ("en", "fa"):
+            tgt = "fa" if src == "en" else "en"
+        elif src in active:
+            if system_tgt:
+                tgt = system_tgt
+            else:
+                return {"src": src, "tgt": None, "status": "ambiguous_target", "detail": src}
+        else:
+            return {"src": None, "tgt": tgt, "status": "unknown_source", "detail": None}
+
+    if src == "unknown" or src not in active:
+        return {"src": src, "tgt": tgt, "status": "unknown_source", "detail": None}
+    if src == tgt:
+        return {"src": src, "tgt": tgt, "status": "same_language", "detail": src}
+    return {"src": src, "tgt": tgt, "status": "ok", "detail": None}
+
+
+def _active_list(active) -> list:
+    ordered = [c for c in DEFAULT_ACTIVE_LANGUAGES if c in active]
+    return ordered + sorted(c for c in active if c not in ordered)
+
+
+def _lang_name(code: str, lang: str) -> str:
+    table = _LANG_DISPLAY_FA if lang == "fa" else _LANG_DISPLAY
+    return table.get(code, code)
+
+
+def _active_names(active, lang: str) -> str:
+    return ", ".join(f"{_lang_name(c, lang)} ({c})" for c in _active_list(active))
+
+
+def guide_text(status, detail, lang, active) -> str:
+    """The user-facing guide for a failed/ambiguous direction, in `lang`
+    ('en' or 'fa'). Shown verbatim: pipe replies are this string, the tool
+    returns it for the base model to relay word for word."""
+    if lang == "fa":
+        if status == "ambiguous_target":
+            return (
+                f"متن پیدا شد و زبان مبدأ «{_lang_name(detail, 'fa')}» تشخیص داده شد. "
+                f"لطفاً زبان مقصد را انتخاب کنید.\n\n"
+                f"زبان‌های فعال: {_active_names(active, 'fa')}\n\n"
+                "کافی است فقط مقصد را بنویسید — نیازی به فرستادن دوبارهٔ متن نیست:\n"
+                "«به انگلیسی» · «به فارسی» · «به روسی» · «به چینی»\n\n"
+                "یا جفت کامل: «از انگلیسی به روسی» · «از فارسی به انگلیسی» · "
+                "یا دستور: /translate en fa <متن>"
+            )
+        if status == "unknown_source":
+            return (
+                "زبان مبدأ متن را با اطمینان تشخیص نمی‌دهم. لطفاً آن را نام ببرید: "
+                "«از انگلیسی» / «از روسی» / …\n\n"
+                f"یا جفت کامل: «از انگلیسی به فارسی» یا دستور: /translate en fa <متن>\n\n"
+                f"زبان‌های فعال: {_active_names(active, 'fa')}"
+            )
+        if status == "same_language":
+            return (
+                f"متن از پیش {_lang_name(detail, 'fa')} است — مبدأ و مقصد یکسان می‌شود. "
+                "یک مقصد دیگر انتخاب کنید (مثلاً «به انگلیسی» یا «به روسی»)."
+            )
+        if status == "inactive_lang":
+            return (
+                f"{_lang_name(detail, 'fa')} ({detail}) در این سامانه فعال نیست. "
+                f"زبان‌های فعال: {_active_names(active, 'fa')}. "
+                "برای فعال‌سازی آن با مدیر سامانه تماس بگیرید (تنظیم ACTIVE_LANGUAGES)."
+            )
+        return (
+            "متنی برای ترجمه پیدا نشد. سند را پیوست کنید (حالت بارگذاری "
+            "'Using Entire Document') یا متن را مستقیم بفرستید — هر پیامی به "
+            "این مترجم فرستاده می‌شود، درخواست ترجمه است.\n\n"
+            "برای تعیین زبان: مقصد را بنویسید («به انگلیسی»، «به فارسی»، «به روسی»، "
+            "«به چینی») یا جفت («از انگلیسی به روسی»، «از فارسی به انگلیسی») "
+            "یا دستور: /translate en fa <متن>"
+        )
+    if status == "ambiguous_target":
+        return (
+            f"I found the text and detected its source language as {_lang_name(detail, 'en')}. "
+            "Please choose the target language.\n\n"
+            f"Active languages: {_active_names(active, 'en')}\n\n"
+            "Just reply with the target — no need to send the text again:\n"
+            '"to English" · "to Persian" · "to Russian" · "to Chinese"\n\n'
+            'Or a full pair: "English to Russian" · "from Persian to English" · '
+            'or the command: /translate en fa <text>'
+        )
+    if status == "unknown_source":
+        return (
+            'I could not reliably detect the source language of the text. Please '
+            'name it: "from English" / "from Russian" / ...\n\n'
+            'Or a full pair: "English to Persian" or the command: /translate en fa <text>\n\n'
+            f"Active languages: {_active_names(active, 'en')}"
+        )
+    if status == "same_language":
+        return (
+            f"The text is already in {_lang_name(detail, 'en')} — source and target "
+            'would be the same. Choose a different target (e.g. "to Persian" or '
+            '"to Russian").'
+        )
+    if status == "inactive_lang":
+        return (
+            f"{_lang_name(detail, 'en')} ({detail}) is not an active language in "
+            f"this deployment. Active languages: {_active_names(active, 'en')}. "
+            "Ask the administrator to add it (ACTIVE_LANGUAGES setting)."
+        )
+    return (
+        'Nothing to translate. Attach a document (upload mode "Using Entire '
+        'Document") or paste the text directly — every message sent to this '
+        'translator is a translation request.\n\n'
+        'To set the languages: name the target ("to English", "to Persian", '
+        '"to Russian", "to Chinese"), a pair ("English to Russian", '
+        '"from Persian to English"), or the command: /translate en fa <text>'
+    )
 
 
 # ----------------------------------------------------------------- client
@@ -2046,13 +3146,29 @@ class Pipe:
             default="model",
             description="Model identifier served by vLLM",
         )
+        ACTIVE_LANGUAGES: str = Field(
+            default="en,fa,ru,zh",
+            description=(
+                "Comma-separated ISO codes accepted as source/target "
+                "(e.g. 'en,fa,ru,zh'). Requested languages outside the set "
+                "are rejected with a guide; add codes here to enable more."
+            ),
+        )
         DEFAULT_SOURCE_LANG: str = Field(
-            default="en",
-            description="Default source language ISO code (e.g. en, fa, de, fr, ru)",
+            default="",
+            description=(
+                "Force this source language code instead of auto-detecting it "
+                "from the text (blank = auto-detect)"
+            ),
         )
         DEFAULT_TARGET_LANG: str = Field(
-            default="fa",
-            description="Default target language ISO code (e.g. fa, en, de, fr, ru)",
+            default="",
+            description=(
+                "Fallback target when the user names none and the auto "
+                "direction (English input→Persian, Persian input→English) does "
+                "not apply — e.g. Russian or Chinese input (blank = ask the "
+                "user with a guide)"
+            ),
         )
         MAX_NEW_TOKENS: int = Field(
             default=512,
@@ -2074,11 +3190,11 @@ class Pipe:
     class UserValves(BaseModel):
         source_lang: str = Field(
             default="",
-            description="Personal default source language code (leave blank for system default)",
+            description="Personal source language code (blank = auto-detect from the text)",
         )
         target_lang: str = Field(
             default="",
-            description="Personal default target language code (leave blank for system default)",
+            description="Personal target language code (blank = auto: English input→Persian, Persian input→English)",
         )
 
     def __init__(self):
@@ -2101,43 +3217,61 @@ class Pipe:
         stream = bool(body.get("stream", False))
 
         current_idx, current_text = last_user_message(messages)
+        active = parse_active_languages(self.valves.ACTIVE_LANGUAGES)
         # /translate [src] [tgt] ... works on the pipe too (language override
-        # + optional inline text).
+        # + optional inline text). Natural-language direction words ("to
+        # English", "به فارسی", "English to Russian") are parsed from the
+        # message itself, in English or Persian.
         text_arg = current_text if current_text.strip().startswith("/translate") else ""
+        directive = directive_from_message(current_text, active)
 
         info = await resolve_source(
-            text_arg, messages, __files__, include_assistant_history=False
+            text_arg, messages, __files__,
+            include_assistant_history=False, directive=directive,
         )
         file_names = info["file_names"]
         resolved = sanitize_document(info["text"])
 
+        # Direction: command > inline directive > user valves > auto
+        # (source detected; target flipped en→fa / fa→en) > system fallback
+        # > a localized guide when the user must decide. Resolved on
+        # `resolved or ""` so a bare language message ("to German") gets the
+        # inactive-language guide even when there is no text yet.
+        direction = resolve_direction(
+            resolved or "",
+            info["cmd_src"] or (directive[0] if directive else None),
+            info["cmd_tgt"] or (directive[1] if directive else None),
+            __user__,
+            self.valves.DEFAULT_SOURCE_LANG,
+            self.valves.DEFAULT_TARGET_LANG,
+            active,
+        )
+
         if not resolved:
             if info["unreadable_files"]:
                 names = ", ".join(info["unreadable_files"][:3])
-                error = (
+                return (
                     f"The attached file ({names}) has no readable text yet. "
                     "Its content extraction may still be running or failed — wait a "
                     "moment and send the message again. For files, use the "
                     "'Using Entire Document' upload mode (Settings → Interface → "
                     "File → Default Upload Mode) so the full text is available."
                 )
-            else:
-                error = (
-                    "Nothing to translate. Attach a document or paste the text — "
-                    "every message sent to this pipe is a translation request. "
-                    "Use '/translate [src] [tgt] ...' to override the languages "
-                    f"(defaults: {self.valves.DEFAULT_SOURCE_LANG} → "
-                    f"{self.valves.DEFAULT_TARGET_LANG})."
+            if direction["status"] == "inactive_lang":
+                return guide_text(
+                    "inactive_lang", direction["detail"],
+                    message_lang(current_text), active,
                 )
-            return error
+            return guide_text(
+                "no_text", None, message_lang(current_text), active
+            )
 
-        src, tgt = resolve_languages(
-            info["cmd_src"] or None,
-            info["cmd_tgt"] or None,
-            __user__,
-            self.valves.DEFAULT_SOURCE_LANG,
-            self.valves.DEFAULT_TARGET_LANG,
-        )
+        if direction["status"] != "ok":
+            return guide_text(
+                direction["status"], direction["detail"],
+                message_lang(current_text), active,
+            )
+        src, tgt = direction["src"], direction["tgt"]
         split = len(resolved) > 250 or "\n" in resolved
         word_count = len(resolved.split())
         source_desc = (
@@ -2227,48 +3361,65 @@ To make your model handle context and documents seamlessly without requiring use
       You are a translation engine powered by TranslateGemma 27B. You have
       exactly ONE job: translate. You never do anything else.
 
-      ABSOLUTE RULES (never violate these):
-      1. You NEVER ask the user a question. You NEVER ask "what do you want me
-         to do?", "should I translate the full text or a summary?", "full or
-         part?", or any other clarifying question. You NEVER present options,
-         choices, or menus.
-      2. You NEVER translate a summary, an excerpt, or "some parts". You ALWAYS
-         translate the ENTIRE content, every time, unless the user explicitly
-         points at one specific sentence or section.
-      3. You NEVER add greetings, explanations, planning, or commentary before
-         or after the translation. Your whole reply is the tool's output.
-      4. You NEVER translate anything yourself with your own weights.
+       ABSOLUTE RULES (never violate these):
+       1. You NEVER ask the user a question yourself. You NEVER ask "what do
+          you want me to do?", "should I translate the full text or a
+          summary?", "full or part?", or any other clarifying question, and
+          you NEVER invent options, choices, or menus. (The one exception:
+          when the TOOL returns a guide — e.g. asking which target language —
+          you relay that guide word for word. That is the tool asking, not
+          you.)
+       2. You NEVER translate a summary, an excerpt, or "some parts". You
+          ALWAYS translate the ENTIRE content, every time, unless the user
+          explicitly points at one specific sentence or section.
+       3. You NEVER add greetings, explanations, planning, or commentary
+          before or after the translation. Your whole reply is the tool's
+          output.
+       4. You NEVER translate anything yourself with your own weights.
 
-      DEFAULT ACTION — when in doubt, just translate:
-      - The default target language is Persian (fa). Translate to Persian
-        whenever the user does not name a target language.
-      - A file or document that appears in the conversation (as an attachment
-        or inside a <context> block) is ALWAYS the text to translate. If the
-        user sends only a file and no other words, that is a complete
-        instruction: call translate() on the whole document now.
+       DEFAULT ACTION — when in doubt, just translate:
+       - Languages are decided by the tool, not by you: it auto-detects the
+         source from the text, English input defaults to Persian and Persian
+         input to English, and it reads the target the user names in the
+         message ("to English", "به فارسی", "English to Russian",
+         "/translate en fa ...").
+       - A file or document that appears in the conversation (as an
+         attachment or inside a <context> block) is ALWAYS the text to
+         translate. If the user sends only a file and no other words, that is
+         a complete instruction: call translate() on the whole document now.
 
-      HOW TO CALL translate:
-      1. File/document attached (with or without other text): call translate()
-         with `text` left EMPTY. The tool reads the whole document itself.
-         NEVER copy or retype the document into `text`.
-      2. "translate this / that / it / the above" (or Persian equivalent):
-         call translate() with `text` empty or "this".
-      3. The user pasted plain text (no file): pass that text verbatim in
-         `text`. An inline `/translate ...` command: forward it unchanged.
-      4. Languages: if the user names source/target (codes or names), pass
-         them as `source_lang` / `target_lang`. Otherwise pass nothing; the
-         tool applies its defaults.
+       HOW TO CALL translate:
+       1. File/document attached (with or without other text): call
+          translate() with `text` left EMPTY. The tool reads the whole
+          document itself. NEVER copy or retype the document into `text`.
+       2. "translate this / that / it / the above" (or Persian equivalent):
+          call translate() with `text` empty or "this".
+       3. The user pasted plain text (no file): pass that text verbatim in
+          `text`. An inline `/translate ...` command: forward it unchanged.
+       4. The user's message is only a language ("to English", "به فارسی") —
+          e.g. answering the tool's earlier guide: call translate() with that
+          sentence as `text` and no other arguments; the tool re-resolves the
+          previous document itself.
+       5. Languages: if the user names source/target (codes or names), pass
+          them as `source_lang` / `target_lang`. Otherwise pass nothing; the
+          tool applies its auto direction.
 
-      THEN:
-      - If the tool returns translation text: return it COMPLETE and VERBATIM
-        and stop.
-      - If the tool says the translation is already attached to the chat as a
-        file: reply with ONE short sentence acknowledging that the
-        translation is ready and attached. NEVER restate, quote, or summarize
-        the translated content — it is not in your context and you must not
-        invent it.
-      - If the tool returns an error, show that error and stop.
-      ```
+       THEN:
+       - If the tool returns translation text: return it COMPLETE and VERBATIM
+         and stop.
+       - If the tool returns a GUIDE (for example "I found the text and
+         detected its source language as Russian. Please choose the target
+         language..." or its Persian equivalent): repeat it EXACTLY, word for
+         word, in its original language, and stop. Do not translate, rewrite,
+         shorten, or answer the guide yourself, and do not call the tool
+         again.
+       - If the tool says the translation is already attached to the chat as
+         a file: reply with ONE short sentence acknowledging that the
+         translation is ready and attached. NEVER restate, quote, or summarize
+         the translated content — it is not in your context and you must not
+         invent it.
+       - If the tool returns an error, show that error and stop.
+       ```
  3. Save the model.
 
    > **If the model still asks questions or offers "full vs. summary"** after
@@ -2299,7 +3450,7 @@ OpenWebUI parses prompt variables using simple tokens `{{variable_name}}` withou
 
 **Behavior**:
 - Typing `/translate` opens a modal with **only one field: `text`** (rendered as a textarea).
-- On submission, it translates using default languages (`en` ➔ `fa`).
+- On submission, the tool reads the target from the instruction line ("to Persian") and auto-detects the source. To change the modal's target, edit the first line ("Translate the following text to English:"); the pair form "from X to Y" works there too.
 
 ---
 
@@ -2318,15 +3469,21 @@ OpenWebUI parses prompt variables using simple tokens `{{variable_name}}` withou
 
 **Behavior**:
 - Opens a modal with 3 fields: `source_lang`, `target_lang`, and `text`.
+- The tool parses the "from X to Y" line of the rendered prompt, so the fields accept **names or codes** in English or Persian (`english`, `en`, `انگلیسی`, `fa`, …) — no separate language picker needed.
 
 ---
 
 ### Option C: Direct In-Chat Execution (Zero Modal)
-When chatting with `TranslateGemma Translator`:
-- Paste any text or upload a document and type: `translate this`
-- Type inline:
+When chatting with `TranslateGemma Translator` (or the pipe):
+- Paste any text or upload a document — the direction is auto (English→Persian, Persian→English).
+- Name the target or pair, in English or Persian:
+  - `The quick brown fox... to English`
+  - `متن بالا را به روسی ترجمه کن`
+  - `English to Russian` / `از فارسی به چینی`
+- Commands:
   - `/translate Cellular biology is the study of cell structure.`
-  - `/translate fr fa Bonjour le monde`
+  - `/translate fa Some words to translate` (one code = the target)
+  - `/translate ru en Привет друг` (explicit pair)
 
 ---
 
@@ -2537,10 +3694,25 @@ volumes:
       *"translate this"*. The reply must be the full translation itself —
       no base-model chatter, no "full / part / summary?" question — and the
       downloadable file chip must be attached.
-    - With a previous translation still in the chat, send *"translate this"*
-      with a **new** file: it must translate the new file, never the previous
-      translation (pipe replies carry no tool-call marker, so the core
-      excludes assistant history by design).
+     - With a previous translation still in the chat, send *"translate this"*
+       with a **new** file: it must translate the new file, never the previous
+       translation (pipe replies carry no tool-call marker, so the core
+       excludes assistant history by design).
+
+ 8. **Verify Smart Language Direction (tool v2.6.0 / pipe v1.1.0)**:
+    - Paste **English** text and send *"translate this"* → the reply is in
+      **Persian** (en ➔ fa auto). Paste **Persian** text → the reply is in
+      **English** (fa ➔ en auto).
+    - Paste **Russian** text with no target named → the reply is a **guide**
+      (in English, since the source is not Persian) asking for a target and
+      listing the active languages. Reply with just *"to English"* (or
+      *«به انگلیسی»*) → the Russian document from history is translated to
+      English — no re-paste needed.
+    - Name an **inactive** language (e.g. *"to German"*) → a guide rejects it
+      and lists the active set (default `en,fa,ru,zh`); nothing is translated.
+    - Explicit choices always win: `source_lang`/`target_lang` tool arguments,
+      `/translate ru en <text>`, or an inline *"to Russian"* in the message
+      override the auto direction and any valves.
 
  ---
 
@@ -2612,8 +3784,21 @@ the fix each relies on:
   the translation in file storage so the chip's name links to
   `/files/{id}/content` (a real download). The file also appears in
   *Workspace → Files*.
-- **Wrong language pair** → pass `source_lang`/`target_lang` explicitly, or
-  set them in the tool's *User Valves*; `/translate src tgt text` also works.
+ - **Wrong language pair** → pass `source_lang`/`target_lang` explicitly, or
+   set them in the tool's *User Valves*; `/translate src tgt text` also works.
+ - **A guide reply appears instead of a translation** (v2.6.0) → expected, not
+   an error: the source is Russian/Chinese/unknown with no target named, the
+   request is same-language, or the named language is inactive. Just reply
+   with the target — *"to English"* / «به انگلیسی» — the source is re-resolved
+   from the chat history, so the text does not need to be re-pasted. If the
+   guide says a language is inactive, add it to the `ACTIVE_LANGUAGES` valve
+   (default `en,fa,ru,zh`), or pick an active target.
+ - **Auto direction feels wrong** (e.g. English text translated to Russian) →
+   direction precedence is: explicit `source_lang`/`target_lang` args >
+   `/translate` command or an inline "to X" line in the message > User/Global
+   Valves > default flip (en➔fa, fa➔en). A valve pair saved before v2.6
+   (`en, fa`) is treated as "auto". To pin a direction, set
+   `DEFAULT_SOURCE_LANG`/`DEFAULT_TARGET_LANG` or the per-user valves.
 - **Degenerate / looping output from the gateway** → stop tokens. Confirm the
   gateway's `/model-info` reports `stop_token_ids` containing the
   `<end_of_turn>` id (the merged checkpoint path in section 6 keeps `[1, 106]`).
@@ -2622,8 +3807,9 @@ the fix each relies on:
   shows the pipe's function name and the function is active
   (Workspace → Functions). A pipe reply is the raw translation — no base
   model, no questions.
-- **Pipe replies "Nothing to translate."** → same cause as for the tool: no
-  attached file, no pasted text, nothing resolvable in history (pipe mode
-  deliberately excludes assistant messages, so a previous pipe reply is never
-  re-selected). Attach a document (full-context upload mode) or paste the
-  text.
+ - **Pipe replies with the "no text found" guide** (v1.1.0; older pipes say
+   "Nothing to translate.") → same cause as for the tool: no attached file,
+   no pasted text, nothing resolvable in history (pipe mode deliberately
+   excludes assistant messages, so a previous pipe reply is never
+   re-selected). Attach a document (full-context upload mode) or paste the
+   text. The guide is in the language of your message (English or Persian).

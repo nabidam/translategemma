@@ -282,11 +282,12 @@ class TestMultiSource:
             {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "function": {"name": "translate", "arguments": "{}"}}]},
             {"role": "tool", "content": "OLD TRANSLATION", "tool_call_id": "c1"},
             {"role": "assistant", "content": "OLD TRANSLATION"},
-            {"role": "user", "content": "translate this to German"},
+            {"role": "user", "content": "translate this to Russian"},
             {"role": "assistant", "content": None, "tool_calls": [{"id": "c2", "function": {"name": "translate", "arguments": "{}"}}]},
         ]
         _run(module, text="this", __messages__=messages, __files__=[])
         assert calls[0]["text"] == "RETRANSLATE SOURCE TEXT please."
+        assert calls[0]["target_lang"] == "ru"
 
 
 class TestHistoryReferences:
@@ -344,7 +345,10 @@ class TestHistoryReferences:
             __messages__=[{"role": "user", "content": "translate this"}],
             __files__=[],
         )
-        assert out.startswith("Error: No text or file content found")
+        # Now a localized guide (the tool has no language context to ask in,
+        # so English) that teaches the language syntax.
+        assert "Nothing to translate" in out
+        assert "to English" in out
         assert calls == []
 
 
@@ -427,17 +431,30 @@ class TestInlineAndCommands:
         module = _load_tool(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
-        _run(module, text="/translate fr fa Bonjour le monde", __messages__=[], __files__=[])
-        assert calls[0]["source_lang"] == "fr"
-        assert calls[0]["target_lang"] == "fa"
-        assert calls[0]["text"] == "Bonjour le monde"
+        _run(module, text="/translate ru en Привет друг", __messages__=[], __files__=[])
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "en"
+        assert calls[0]["text"] == "Привет друг"
 
-    def test_translate_command_with_region_code(self, monkeypatch):
+    def test_translate_command_inactive_language_guides(self, monkeypatch):
+        # fr is not in the active set: no gateway call, a guide is returned
+        # for the model to relay.
         module = _load_tool(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
-        _run(module, text="/translate en pt-BR Hello there friend", __messages__=[], __files__=[])
-        assert calls[0]["target_lang"] == "pt-br"
+        out = _run(module, text="/translate fr fa Bonjour le monde", __messages__=[], __files__=[])
+        assert calls == []
+        assert "French" in out and "not an active language" in out
+
+    def test_translate_command_with_region_code(self, monkeypatch):
+        # Region codes are recognized (the body stays clean) but pt-br is not
+        # an active language: guide, no call.
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        out = _run(module, text="/translate en pt-BR Hello there friend", __messages__=[], __files__=[])
+        assert calls == []
+        assert "pt-br" in out
 
     def test_simple_translate_command(self, monkeypatch):
         module = _load_tool(monkeypatch)
@@ -490,10 +507,10 @@ class TestLanguages:
             text="Some text here to translate ok",
             __messages__=[],
             __files__=[],
-            __user__={"valves": {"source_lang": "de", "target_lang": "ru"}},
+            __user__={"valves": {"source_lang": "ru", "target_lang": "fa"}},
         )
-        assert calls[0]["source_lang"] == "de"
-        assert calls[0]["target_lang"] == "ru"
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "fa"
 
     def test_explicit_args_beat_valves(self, monkeypatch):
         module = _load_tool(monkeypatch)
@@ -506,10 +523,80 @@ class TestLanguages:
             target_lang="fa",
             __messages__=[],
             __files__=[],
-            __user__={"valves": {"source_lang": "de", "target_lang": "ru"}},
+            __user__={"valves": {"source_lang": "ru", "target_lang": "zh"}},
         )
         assert calls[0]["source_lang"] == "en"
         assert calls[0]["target_lang"] == "fa"
+
+    def test_russian_text_without_target_returns_guide(self, monkeypatch):
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        out = _run(
+            module,
+            text="Это довольно длинное русское предложение для надёжного определения языка.",
+            __messages__=[],
+            __files__=[],
+        )
+        assert calls == []
+        assert "Russian" in out
+        assert "to English" in out
+
+    def test_directive_in_user_message_applies(self, monkeypatch):
+        # The user asked for Persian in the message; the model passed the
+        # text itself — the directive from the message must still apply.
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        messages = [
+            {"role": "user", "content": "hello world there to Persian"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "function": {"name": "translate", "arguments": "{}"}}]},
+        ]
+        _run(
+            module,
+            text="hello world there to Persian",
+            __messages__=messages,
+            __files__=[],
+        )
+        assert calls[0]["target_lang"] == "fa"
+
+    def test_pure_directive_as_text_arg_resolves_history(self, monkeypatch):
+        # The base model forwarded the follow-up words themselves as `text`;
+        # the tool must pick the real source from the history instead.
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        ru_doc = "Это довольно длинное русское предложение для надёжного определения языка."
+        messages = [
+            {"role": "user", "content": ru_doc},
+            {"role": "assistant", "content": "guide..."},
+            {"role": "user", "content": "to English"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "function": {"name": "translate", "arguments": "{}"}}]},
+        ]
+        _run(module, text="to English", __messages__=messages, __files__=[])
+        assert calls[0]["text"] == ru_doc
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "en"
+
+    def test_same_language_returns_guide(self, monkeypatch):
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        messages = [
+            {"role": "user", "content": "The quick brown fox jumps over the lazy dog."},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "function": {"name": "translate", "arguments": "{}"}}]},
+        ]
+        out = _run(module, text="to English", __messages__=messages, __files__=[])
+        assert calls == []
+        assert "already in English" in out
+
+    def test_inactive_language_returns_guide(self, monkeypatch):
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        out = _run(module, text="to German", __messages__=[], __files__=[])
+        assert calls == []
+        assert "German" in out and "not an active language" in out
 
 
 class TestSanitization:

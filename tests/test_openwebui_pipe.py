@@ -177,8 +177,15 @@ class TestResolution:
         _make_capturing_backend(module, calls)
         out = _run_pipe(module, body={"messages": [user_msg("translate this")], "stream": False})
         assert "Nothing to translate" in out
-        assert "defaults: en" in out
+        # The no-text reply is now a guide that teaches the language syntax.
+        assert "to English" in out and "/translate en fa <text>" in out
         assert calls == []
+
+    def test_no_text_guide_localized_persian(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        out = _run_pipe(module, body={"messages": [user_msg("متن بالا را ترجمه کن")], "stream": False})
+        assert "ترجمه" in out
+        assert "به انگلیسی" in out
 
     def test_unreadable_file_error(self, monkeypatch):
         module = _load_pipe(monkeypatch)
@@ -236,11 +243,175 @@ class TestResolution:
         module = _load_pipe(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
-        messages = [user_msg("/translate en de some words to translate")]
+        messages = [user_msg("/translate en ru some words to translate")]
         _run_pipe(module, body={"messages": messages, "stream": False})
         assert calls[0]["source_lang"] == "en"
-        assert calls[0]["target_lang"] == "de"
+        assert calls[0]["target_lang"] == "ru"
         assert calls[0]["text"] == "some words to translate"
+
+    def test_translate_command_single_code_is_target(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        messages = [user_msg("/translate fa some words to translate")]
+        _run_pipe(module, body={"messages": messages, "stream": False})
+        assert calls[0]["source_lang"] == "en"  # detected
+        assert calls[0]["target_lang"] == "fa"
+        assert calls[0]["text"] == "some words to translate"
+
+
+class TestDirection:
+    """Smart default direction: source auto-detected, target flipped
+    en→fa / fa→en; anything else asks the user with a guide."""
+
+    RU_DOC = "Это довольно длинное русское предложение для надёжного определения языка."
+    FA_DOC = "زبان فارسی یکی از زیباترین زبان‌های جهان است و دارای آواهای منحصربه‌فردی می‌باشد."
+    EN_DOC = "The quick brown fox jumps over the lazy dog."
+
+    def test_english_input_flips_to_persian(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        _run_pipe(module, body={"messages": [user_msg(self.EN_DOC)], "stream": False})
+        assert calls[0]["source_lang"] == "en"
+        assert calls[0]["target_lang"] == "fa"
+
+    def test_persian_input_flips_to_english(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        _run_pipe(module, body={"messages": [user_msg(self.FA_DOC)], "stream": False})
+        assert calls[0]["source_lang"] == "fa"
+        assert calls[0]["target_lang"] == "en"
+
+    def test_russian_input_gets_guide_no_call(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        out = _run_pipe(module, body={"messages": [user_msg(self.RU_DOC)], "stream": False})
+        assert calls == []
+        assert "Russian" in out
+        assert "to English" in out and "to Persian" in out
+
+    def test_russian_guide_localized_persian(self, monkeypatch):
+        # The guide follows the language of the USER message, not the doc.
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        messages = [user_msg(self.RU_DOC), user_msg("متن بالا را ترجمه کن")]
+        out = _run_pipe(module, body={"messages": messages, "stream": False})
+        assert calls == []
+        assert "زبان مقصد" in out
+        assert "به انگلیسی" in out
+
+    def test_followup_target_resolves_history_text(self, monkeypatch):
+        # The stateless answer to a guide: just "to English" — the Russian
+        # doc comes back from history and is translated ru→en.
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        messages = [
+            user_msg(self.RU_DOC),
+            {"role": "assistant", "content": "guide..."},
+            user_msg("to English"),
+        ]
+        out = _run_pipe(module, body={"messages": messages, "stream": False})
+        assert out == "TRANSLATION_OUTPUT"
+        assert calls[0]["text"] == self.RU_DOC
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "en"
+
+    def test_followup_target_persian(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        messages = [
+            user_msg(self.RU_DOC),
+            {"role": "assistant", "content": "guide..."},
+            user_msg("به انگلیسی"),
+        ]
+        _run_pipe(module, body={"messages": messages, "stream": False})
+        assert calls[0]["text"] == self.RU_DOC
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "en"
+
+    def test_inline_target_with_pasted_text(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        messages = [user_msg("hello world there to Persian")]
+        _run_pipe(module, body={"messages": messages, "stream": False})
+        assert calls[0]["text"] == "hello world there to Persian"
+        assert calls[0]["target_lang"] == "fa"
+
+    def test_inactive_language_guide(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        out = _run_pipe(
+            module, body={"messages": [user_msg("to German")], "stream": False}
+        )
+        assert calls == []
+        assert "German" in out and "not an active language" in out
+
+    def test_same_language_guide(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        messages = [user_msg(self.EN_DOC), user_msg("to English")]
+        out = _run_pipe(module, body={"messages": messages, "stream": False})
+        assert calls == []
+        assert "already in English" in out
+
+    def test_user_valve_target_beats_flip(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        _run_pipe(
+            module,
+            body={"messages": [user_msg(self.EN_DOC)], "stream": False},
+            __user__={"id": "u1", "valves": {"target_lang": "ru"}},
+        )
+        assert calls[0]["target_lang"] == "ru"
+
+    def test_user_valve_target_resolves_ambiguity(self, monkeypatch):
+        # A personal default target silences the guide for ru/zh input.
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        _run_pipe(
+            module,
+            body={"messages": [user_msg(self.RU_DOC)], "stream": False},
+            __user__={"id": "u1", "valves": {"target_lang": "zh"}},
+        )
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "zh"
+
+    def test_system_fallback_target_silences_guide(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        _run_pipe(
+            module,
+            valves={"DEFAULT_TARGET_LANG": "fa"},
+            body={"messages": [user_msg(self.RU_DOC)], "stream": False},
+        )
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "fa"
+
+    def test_legacy_en_fa_defaults_read_as_auto(self, monkeypatch):
+        # Pre-2.6 saved valves (en, fa) must not force an English source on
+        # Persian text — the legacy pair is the "auto" marker.
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        _run_pipe(
+            module,
+            valves={"DEFAULT_SOURCE_LANG": "en", "DEFAULT_TARGET_LANG": "fa"},
+            body={"messages": [user_msg(self.FA_DOC)], "stream": False},
+        )
+        assert calls[0]["source_lang"] == "fa"
+        assert calls[0]["target_lang"] == "en"
 
     def test_user_valves_dict_shape(self, monkeypatch):
         module = _load_pipe(monkeypatch)

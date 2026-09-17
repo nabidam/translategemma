@@ -1,8 +1,8 @@
 """
 title: TranslateGemma Translation Tool (Context & File Aware)
 author: TranslateGemma Team
-description: High-accuracy translation using finetuned TranslateGemma 27B. Self-resolves the text to translate from uploaded documents, conversation context, and inline text — no manual copy/paste by the model. Never falls back to the system prompt. Strips non-translatable artifacts (base64 image blobs, HTML) before translating. Every successful translation is attached to the chat as a downloadable file (stored in OpenWebUI file storage); large translations are delivered as that file alone, with a short acknowledgement instead of making the base model re-emit them.
-version: 2.5.0
+description: High-accuracy translation using finetuned TranslateGemma 27B. Self-resolves the text to translate from uploaded documents, conversation context, and inline text — no manual copy/paste by the model. Never falls back to the system prompt. Strips non-translatable artifacts (base64 image blobs, HTML) before translating. Every successful translation is attached to the chat as a downloadable file (stored in OpenWebUI file storage); large translations are delivered as that file alone, with a short acknowledgement instead of making the base model re-emit them. Languages: the source is auto-detected (English→Persian, Persian→English by default); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian"); when the direction is missing or ambiguous the tool returns a guide for the user to relay verbatim.
+version: 2.6.0
 license: MIT
 requirements: requests, pydantic
 """
@@ -29,13 +29,29 @@ class Tools:
             default="model",
             description="Model identifier served by vLLM",
         )
+        ACTIVE_LANGUAGES: str = Field(
+            default="en,fa,ru,zh",
+            description=(
+                "Comma-separated ISO codes accepted as source/target "
+                "(e.g. 'en,fa,ru,zh'). Requested languages outside the set "
+                "are rejected with a guide; add codes here to enable more."
+            ),
+        )
         DEFAULT_SOURCE_LANG: str = Field(
-            default="en",
-            description="Default source language ISO code (e.g. en, fa, de, fr, ru)",
+            default="",
+            description=(
+                "Force this source language code instead of auto-detecting it "
+                "from the text (blank = auto-detect)"
+            ),
         )
         DEFAULT_TARGET_LANG: str = Field(
-            default="fa",
-            description="Default target language ISO code (e.g. fa, en, de, fr, ru)",
+            default="",
+            description=(
+                "Fallback target when the user names none and the auto "
+                "direction (English input→Persian, Persian input→English) does "
+                "not apply — e.g. Russian or Chinese input (blank = ask the "
+                "user with a guide)"
+            ),
         )
         MAX_NEW_TOKENS: int = Field(
             default=512,
@@ -69,11 +85,11 @@ class Tools:
     class UserValves(BaseModel):
         source_lang: str = Field(
             default="",
-            description="Personal default source language code (leave blank for system default)",
+            description="Personal source language code (blank = auto-detect from the text)",
         )
         target_lang: str = Field(
             default="",
-            description="Personal default target language code (leave blank for system default)",
+            description="Personal target language code (blank = auto: English input→Persian, Persian input→English)",
         )
 
     def __init__(self):
@@ -95,25 +111,59 @@ class Tools:
         __event_emitter__: Optional[Callable[[dict], Any]] = None,
     ) -> str:
         """
-        Translates text, documents, or conversation context using finetuned TranslateGemma 27B. ALWAYS translate the ENTIRE content — never a summary or partial excerpt, and never ask the user whether to translate all or part. A file/document attached with no instruction is a complete request to translate it in full (default target: Persian).
+        Translates text, documents, or conversation context using finetuned TranslateGemma 27B. ALWAYS translate the ENTIRE content — never a summary or partial excerpt, and never ask the user whether to translate all or part. A file/document attached with no instruction is a complete request to translate it in full (target auto: Persian for English input, English for Persian input).
 
-        :param text: Text to translate. For uploaded files and references like 'this' or 'the above', leave it empty or pass 'this' — the tool locates the document/message itself. Pass inline/pasted text here verbatim. `/translate [src] [tgt] ...` is also accepted.
-        :param source_lang: Source language code (e.g. 'en', 'fa', 'de', 'fr', 'ru').
-        :param target_lang: Target language code (e.g. 'fa', 'en', 'de', 'fr', 'ru').
+        Languages are decided deterministically: explicit source_lang/target_lang > a /translate command in the message > direction words in the user's message ("to English", "به فارسی", "English to Russian") > the user's personal valves > auto (source detected from the text, target flipped en→fa / fa→en). When the direction cannot be decided (e.g. Russian or Chinese input with no target) or the requested language is not active, the tool returns a GUIDE — a short bilingual-UX instruction for the user. Relay a guide VERBATIM, word for word, in its original language, and stop; never answer the guide yourself.
+
+        :param text: Text to translate. For uploaded files and references like 'this' or 'the above', leave it empty or pass 'this' — the tool locates the document/message itself. Pass inline/pasted text here verbatim. `/translate [src] [tgt] ...` and `/translate <code> ...` are also accepted.
+        :param source_lang: Source language code or name (e.g. 'en', 'fa', 'russian').
+        :param target_lang: Target language code or name (e.g. 'fa', 'en', 'persian').
         :param split_sentences: Whether to chunk long documents structure-preservingly (blocks/lines/sentences) for concurrent batching.
-        :return: Translated text. Every successful translation is attached to the chat as a downloadable file (ALWAYS_ATTACH_FILE valve). Translations longer than the RELAY_MAX_CHARS valve are returned to the model as a short acknowledgement (the attached file carries the content) instead of the full text.
+        :return: Translated text, or a guide to relay verbatim when the direction is missing/ambiguous/inactive. Every successful translation is attached to the chat as a downloadable file (ALWAYS_ATTACH_FILE valve). Translations longer than the RELAY_MAX_CHARS valve are returned to the model as a short acknowledgement (the attached file carries the content) instead of the full text.
         """
         # 1-3. Deterministic source resolution (files, context blocks, message
         #      text, history) — never the system prompt, never a prior relay.
-        info = await resolve_source(text, __messages__, __files__)
+        # Direction words ("to English", "به فارسی") in the current message
+        # are passed to the resolver so a bare follow-up ("to English") picks
+        # up the text from the file/history instead of translating the words.
+        _, current_text = last_user_message(__messages__)
+        active = parse_active_languages(self.valves.ACTIVE_LANGUAGES)
+        directive = directive_from_message(current_text, active)
+        if not (directive[0] or directive[1]):
+            # The model may forward the user's language words themselves as
+            # `text` (e.g. "to German") — parse them there too.
+            alt = directive_from_message(text or "", active)
+            if alt[0] or alt[1]:
+                directive = alt
+        info = await resolve_source(text, __messages__, __files__, directive=directive)
         file_names = info["file_names"]
         unreadable_files = info["unreadable_files"]
         if info["cmd_src"]:
             source_lang = info["cmd_src"]
         if info["cmd_tgt"]:
             target_lang = info["cmd_tgt"]
+        if not source_lang and directive and directive[0]:
+            source_lang = directive[0]
+        if not target_lang and directive and directive[1]:
+            target_lang = directive[1]
 
         resolved = info["text"]
+
+        # Direction: explicit args > /translate command > inline directive >
+        # user valves > auto (source detected; target flipped en→fa / fa→en)
+        # > system fallback > a localized guide. Resolved on `resolved or ""`
+        # so a bare language message ("to German") gets the inactive-language
+        # guide even when there is no text yet.
+        direction = resolve_direction(
+            resolved or "",
+            source_lang,
+            target_lang,
+            __user__,
+            self.valves.DEFAULT_SOURCE_LANG,
+            self.valves.DEFAULT_TARGET_LANG,
+            active,
+        )
+
         if not resolved:
             if unreadable_files:
                 names = ", ".join(unreadable_files[:3])
@@ -124,11 +174,12 @@ class Tools:
                     "'Using Entire Document' upload mode (Settings → Interface → "
                     "File → Default Upload Mode) so the full text is available."
                 )
-            return (
-                "Error: No text or file content found to translate. "
-                "Upload a file (with full-context upload mode), paste the text, "
-                "or point at a specific earlier message."
-            )
+            if direction["status"] == "inactive_lang":
+                return guide_text(
+                    "inactive_lang", direction["detail"],
+                    message_lang(current_text), active,
+                )
+            return guide_text("no_text", None, message_lang(current_text), active)
 
         # OCR markdown and scraped pages carry non-translatable payloads
         # (base64 image data, HTML). Translating them produces garbage and
@@ -141,13 +192,12 @@ class Tools:
                 "binary data, or markup). Nothing was sent to the translator."
             )
 
-        src, tgt = resolve_languages(
-            source_lang,
-            target_lang,
-            __user__,
-            self.valves.DEFAULT_SOURCE_LANG,
-            self.valves.DEFAULT_TARGET_LANG,
-        )
+        if direction["status"] != "ok":
+            return guide_text(
+                direction["status"], direction["detail"],
+                message_lang(current_text), active,
+            )
+        src, tgt = direction["src"], direction["tgt"]
 
         if split_sentences is None:
             split_sentences = len(resolved) > 250 or "\n" in resolved

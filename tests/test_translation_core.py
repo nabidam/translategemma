@@ -162,25 +162,250 @@ class TestResolveFromMessages:
         assert 3 in relays
 
 
-class TestResolveLanguages:
-    def test_explicit_beats_valves(self, core):
-        assert core.resolve_languages("en", "fa", {"valves": {"source_lang": "de", "target_lang": "ru"}}, "x", "y") == ("en", "fa")
+class TestParseCommandNewForms:
+    def test_pair_codes(self, core):
+        assert core.parse_command("/translate en fa hello world") == ("hello world", "en", "fa")
 
-    def test_dict_valves(self, core):
-        assert core.resolve_languages(None, None, {"valves": {"source_lang": "de", "target_lang": "ru"}}, "en", "fa") == ("de", "ru")
+    def test_pair_names_and_code(self, core):
+        assert core.parse_command("/translate english fa hello") == ("hello", "en", "fa")
+
+    def test_single_code_is_target(self, core):
+        assert core.parse_command("/translate fa hello world") == ("hello world", None, "fa")
+
+    def test_single_name_is_not_target(self, core):
+        # A bare full name must not swallow content: 'chinese food recipes'
+        # is text to translate, not a target language.
+        assert core.parse_command("/translate chinese food recipes") == ("chinese food recipes", None, None)
+
+    def test_lone_code_no_body(self, core):
+        assert core.parse_command("/translate fa") == ("", None, "fa")
+
+    def test_region_code_recognized(self, core):
+        # Region-form codes are recognized so the body is kept clean; the
+        # active-set check (resolve_direction) rejects them with a guide.
+        assert core.parse_command("/translate en pt-BR olá mundo") == ("olá mundo", "en", "pt-br")
+
+    def test_short_content_words_not_swallowed(self, core):
+        assert core.parse_command("/translate in the field report") == ("in the field report", None, None)
+
+
+class TestDetectLanguage:
+    def test_each_active_script(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        assert core.detect_language("The quick brown fox jumps over the lazy dog repeatedly.", active) == "en"
+        assert core.detect_language("زبان فارسی یکی از زیباترین زبان‌های جهان است.", active) == "fa"
+        assert core.detect_language("Это довольно длинное русское предложение.", active) == "ru"
+        assert core.detect_language("这是一个足够长的中文句子。", active) == "zh"
+
+    def test_persian_doc_with_english_terms(self, core):
+        # Long English technical terms must not out-vote the Persian body.
+        text = "المدل transformer جدید از روش attention استفاده می‌کند و عملکرد آن بسیار بهتر از مدل قبلی است."
+        assert core.detect_language(text, core.parse_active_languages("en,fa,ru,zh")) == "fa"
+
+    def test_english_doc_with_persian_quote(self, core):
+        text = "The paper shows that attention is all you need. The note read: «توجه همه چیز است» in the appendix."
+        assert core.detect_language(text, core.parse_active_languages("en,fa,ru,zh")) == "en"
+
+    def test_persian_digits_count_as_persian(self, core):
+        assert core.detect_language("۱۲۳۴۵", core.parse_active_languages("en,fa,ru,zh")) == "fa"
+
+    def test_plain_digits_unknown(self, core):
+        assert core.detect_language("12345 67890", core.parse_active_languages("en,fa,ru,zh")) == "unknown"
+
+    def test_inactive_script_unknown(self, core):
+        assert core.detect_language("привет мир это тест", {"en", "fa", "zh"}) == "unknown"
+
+    def test_empty_unknown(self, core):
+        assert core.detect_language("", core.parse_active_languages("en,fa,ru,zh")) == "unknown"
+
+    def test_url_does_not_spoof_latin(self, core):
+        text = "نسخه‌ی جدید را از https://example.com/very/long/path/abc/def/ghi دانلود کنید"
+        assert core.detect_language(text, core.parse_active_languages("en,fa,ru,zh")) == "fa"
+
+
+class TestParseDirection:
+    def test_target_english(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        assert core.parse_direction("to English", active) == {"src": None, "tgt": "en", "span": "to English"}
+
+    def test_target_persian(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        assert core.parse_direction("به فارسی", active) == {"src": None, "tgt": "fa", "span": "به فارسی"}
+
+    def test_target_persian_with_zaban(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        d = core.parse_direction("به زبان انگلیسی", active)
+        assert d["tgt"] == "en"
+
+    def test_source_only(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        assert core.parse_direction("from English", active)["src"] == "en"
+        assert core.parse_direction("از فارسی", active)["src"] == "fa"
+
+    def test_pair_english(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        d = core.parse_direction("English to Persian", active)
+        assert (d["src"], d["tgt"]) == ("en", "fa")
+
+    def test_pair_persian(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        d = core.parse_direction("از انگلیسی به فارسی", active)
+        assert (d["src"], d["tgt"]) == ("en", "fa")
+
+    def test_pair_arrow_codes(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        d = core.parse_direction("en->fa", active)
+        assert (d["src"], d["tgt"]) == ("en", "fa")
+
+    def test_inactive_name_still_returned(self, core):
+        # The guide needs to know WHICH language was asked for.
+        active = core.parse_active_languages("en,fa,ru,zh")
+        d = core.parse_direction("to German", active)
+        assert d["tgt"] == "de"
+
+    def test_no_directive_in_plain_text(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        assert core.parse_direction("Hello world", active) == {"src": None, "tgt": None, "span": None}
+
+    def test_no_false_positive_persian_affix(self, core):
+        # 'بهترین' (best) starts with 'به' but is not a directive.
+        active = core.parse_active_languages("en,fa,ru,zh")
+        assert core.parse_direction("بهترین", active)["tgt"] is None
+
+    def test_no_false_positive_english_content(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        assert core.parse_direction("I moved to England last year", active)["tgt"] is None
+
+
+class TestDirectiveFromMessage:
+    def test_short_line_parsed(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        assert core.directive_from_message("to English", active) == (None, "en", "to English")
+
+    def test_multi_line_only_instruction_line(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        t = "Translate the following text to English:\n\nBODY"
+        assert core.directive_from_message(t, active) == (None, "en", "to English")
+
+    def test_multi_line_non_instruction_first_line_ignored(self, core):
+        # A document whose first line merely contains 'to English' is safe.
+        active = core.parse_active_languages("en,fa,ru,zh")
+        t = "to English readers, this letter is about the weather.\n\nMore body text here."
+        assert core.directive_from_message(t, active) == (None, None, None)
+
+    def test_pure_directive(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        d = core.parse_direction("to English", active)
+        assert core.is_pure_directive("to English", (None, "en", d["span"]))
+        d = core.parse_direction("به انگلیسی", active)
+        assert core.is_pure_directive("به انگلیسی", (None, "en", d["span"]))
+        d = core.parse_direction("translate this to English", active)
+        assert core.is_pure_directive("translate this to English", (None, "en", d["span"]))
+
+    def test_content_with_directive_not_pure(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        d = core.parse_direction("hello world to English", active)
+        assert not core.is_pure_directive("hello world to English", (None, "en", d["span"]))
+
+    def test_long_message_not_pure(self, core):
+        d = core.parse_direction("to English", core.parse_active_languages("en,fa,ru,zh"))
+        long = "to English\n\n" + "word " * 60
+        assert not core.is_pure_directive(long, (None, "en", d["span"]))
+
+
+class TestResolveDirection:
+    def test_english_flips_to_persian(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("The quick brown fox jumps over the lazy dog.", None, None, {}, "", "", active)
+        assert r == {"src": "en", "tgt": "fa", "status": "ok", "detail": None}
+
+    def test_persian_flips_to_english(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("زبان فارسی یکی از زیباترین زبان‌های جهان است.", None, None, {}, "", "", active)
+        assert r == {"src": "fa", "tgt": "en", "status": "ok", "detail": None}
+
+    def test_russian_ambiguous(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("Это довольно длинное русское предложение.", None, None, {}, "", "", active)
+        assert r["status"] == "ambiguous_target" and r["detail"] == "ru"
+
+    def test_chinese_ambiguous(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("这是一个足够长的中文句子。", None, None, {}, "", "", active)
+        assert r["status"] == "ambiguous_target" and r["detail"] == "zh"
+
+    def test_ambiguous_resolved_by_user_valve(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction(
+            "Это довольно длинное русское предложение.", None, None,
+            {"valves": {"target_lang": "en"}}, "", "", active,
+        )
+        assert r == {"src": "ru", "tgt": "en", "status": "ok", "detail": None}
+
+    def test_ambiguous_resolved_by_system_fallback(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("这是一个足够长的中文句子。", None, None, {}, "", "ru", active)
+        assert r == {"src": "zh", "tgt": "ru", "status": "ok", "detail": None}
+
+    def test_target_hint_beats_flip(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("The quick brown fox jumps over the lazy dog.", None, "ru", {}, "", "", active)
+        assert r == {"src": "en", "tgt": "ru", "status": "ok", "detail": None}
+
+    def test_explicit_beats_valves(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction(
+            "The quick brown fox jumps over the lazy dog.", "ru", "fa",
+            {"valves": {"source_lang": "en", "target_lang": "en"}}, "x", "y", active,
+        )
+        assert r["status"] == "ok" and (r["src"], r["tgt"]) == ("ru", "fa")
+
+    def test_user_valves_dict_shape(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction(
+            "The quick brown fox jumps over the lazy dog.", None, None,
+            {"valves": {"source_lang": "ru", "target_lang": "fa"}}, "", "", active,
+        )
+        assert r == {"src": "ru", "tgt": "fa", "status": "ok", "detail": None}
 
     def test_instance_valves_pydantic_v2_shape(self, core):
         # Production shape: OpenWebUI injects a UserValves *instance*
         # (pydantic v2 models are not mappings — `**instance` would fail).
         class Valves:
-            source_lang = "de"
-            target_lang = "ru"
+            source_lang = "ru"
+            target_lang = "fa"
 
-        assert core.resolve_languages(None, None, {"valves": Valves()}, "en", "fa") == ("de", "ru")
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("The quick brown fox jumps over the lazy dog.", None, None, {"valves": Valves()}, "", "", active)
+        assert r == {"src": "ru", "tgt": "fa", "status": "ok", "detail": None}
 
-    def test_defaults(self, core):
-        assert core.resolve_languages(None, None, {}, "en", "fa") == ("en", "fa")
-        assert core.resolve_languages(None, None, None, "en", "fa") == ("en", "fa")
+    def test_legacy_default_pair_reads_as_auto(self, core):
+        # Saved pre-2.6 configs kept (en, fa) as the default pair; forcing
+        # src=en would mislabel Persian text, so the exact legacy pair is
+        # treated as unset.
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("زبان فارسی یکی از زیباترین زبان‌های جهان است.", None, None, {}, "en", "fa", active)
+        assert r == {"src": "fa", "tgt": "en", "status": "ok", "detail": None}
+
+    def test_same_language(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("The quick brown fox jumps over the lazy dog.", None, "en", {}, "", "", active)
+        assert r["status"] == "same_language" and r["detail"] == "en"
+
+    def test_inactive_language(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("The quick brown fox jumps over the lazy dog.", None, "de", {}, "", "", active)
+        assert r["status"] == "inactive_lang" and r["detail"] == "de"
+
+    def test_name_normalized(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("The quick brown fox jumps over the lazy dog.", None, "Persian", {}, "", "", active)
+        assert r == {"src": "en", "tgt": "fa", "status": "ok", "detail": None}
+
+    def test_unknown_source(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("12345 67890", None, None, {}, "", "", active)
+        assert r["status"] == "unknown_source"
 
 
 class TestBuildFileName:
@@ -320,3 +545,75 @@ class TestResolveSource:
         info = self._run(core.resolve_source("", messages, []))
         assert info["text"] == "The quick brown fox jumps over the lazy dog."
         assert info["source"] == "message text"
+
+    def test_pure_directive_followup_takes_history(self, core):
+        # Guide follow-up: the current message is only "to English"; the
+        # text comes from the earlier user message, not the directive words.
+        messages = [
+            {"role": "user", "content": [{"type": "text", "text": "The quick brown fox jumps over the lazy dog."}]},
+            {"role": "assistant", "content": "guide"},
+            {"role": "user", "content": [{"type": "text", "text": "to English"}]},
+        ]
+        d = core.parse_direction("to English", core.parse_active_languages("en,fa,ru,zh"))
+        info = self._run(
+            core.resolve_source("", messages, [], include_assistant_history=False,
+                                directive=(d["src"], d["tgt"], d["span"]))
+        )
+        assert info["text"] == "The quick brown fox jumps over the lazy dog."
+        assert info["source"] == "conversation history"
+
+    def test_pure_directive_with_file_takes_file(self, core):
+        files = [
+            {"type": "file", "id": "f1", "name": "doc.md",
+             "file": {"data": {"content": "First paragraph of the document."}}},
+        ]
+        d = core.parse_direction("to English", core.parse_active_languages("en,fa,ru,zh"))
+        info = self._run(core.resolve_source("to English", [], files,
+                                             directive=(d["src"], d["tgt"], d["span"])))
+        assert info["text"] == "First paragraph of the document."
+        assert info["source"] == "attached file"
+
+    def test_content_with_trailing_directive_kept(self, core):
+        # The directive is parsed, but content that carries the phrase is
+        # still the text (only pure-directive messages are suppressed).
+        messages = [
+            {"role": "user", "content": "hello world there to Persian"},
+        ]
+        d = core.parse_direction("hello world there to Persian", core.parse_active_languages("en,fa,ru,zh"))
+        info = self._run(core.resolve_source("", messages, [], directive=(d["src"], d["tgt"], d["span"])))
+        assert info["text"] == "hello world there to Persian"
+
+
+class TestGuideText:
+    def test_ambiguous_english(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        g = core.guide_text("ambiguous_target", "ru", "en", active)
+        assert "Russian" in g
+        assert "to English" in g and "/translate en fa <text>" in g
+
+    def test_ambiguous_persian(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        g = core.guide_text("ambiguous_target", "ru", "fa", active)
+        assert "روسی" in g
+        assert "به انگلیسی" in g
+
+    def test_inactive_names_the_language(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        g = core.guide_text("inactive_lang", "de", "en", active)
+        assert "German" in g and "not an active language" in g
+
+    def test_same_language(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        g = core.guide_text("same_language", "en", "en", active)
+        assert "already in English" in g
+
+    def test_no_text(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        g = core.guide_text("no_text", None, "en", active)
+        assert "Nothing to translate" in g
+        g_fa = core.guide_text("no_text", None, "fa", active)
+        assert "ترجمه" in g_fa
+
+    def test_message_lang(self, core):
+        assert core.message_lang("متن بالا را ترجمه کن") == "fa"
+        assert core.message_lang("translate this") == "en"
