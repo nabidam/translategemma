@@ -34,6 +34,9 @@
     en→fa → adapter, everything else (incl. fa→en, which the adapter CANNOT
     do — it echoes Persian) → base. Details + pre-cutover gate:
     `docs/2026-09-17_finetune_direction_forgetting_analysis.md` §Option C.
+    Gate tooling: `scripts/probe_direction_matrix.py` (directions, per
+    endpoint) and `scripts/check_adapter_fidelity.py` (adapter ≈ merged on
+    en→fa).
   - The chat template lives in a **standalone `/merged/chat_template.jinja`**
     file — `tokenizer_config.json` carries no `chat_template` key. Any local
     tokenizer copy for the gateway must include that jinja file, or

@@ -308,9 +308,13 @@ fallback test, not the plan.
    →fa cell kept on the adapter) PASS; `--model translategemma` → all 12
    cells PASS — this also proves the stock base is fully bidirectional on
    *this* vLLM build.
-2. Adapter fidelity: greedy en→fa outputs of `tg-fa` ≈ the current
-   `/merged` on a sample from `data/splits/test.jsonl` (gate check 3, now
-   reading "adapter ≈ merge" instead of "merge ≈ base+adapter").
+2. Adapter fidelity: `scripts/check_adapter_fidelity.py` measures greedy
+   en→fa agreement between the reference (today's `/merged`) and the
+   candidate (`tg-fa` on the hybrid server) — same gateway rendering on
+   both sides, so the only variable is the weights; judged exactly and
+   whitespace-normalised over a sample (default: the committed
+   `data/testsets/flores200_devtest_en_fa.csv`) (gate check 3, now reading
+   "adapter ≈ merge" instead of "merge ≈ base+adapter").
 3. fa→en via the base: probe verdict plus an eyeball of ~10 samples.
 4. p50/p99 latency: adapter path vs merged path (the per-request LoRA
    overhead), base path vs today.
