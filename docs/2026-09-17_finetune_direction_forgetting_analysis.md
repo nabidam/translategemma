@@ -13,26 +13,33 @@ gate).
 Probed the live vLLM (container `translategemma`, model `translategemma`,
 root `/merged`) with the checkpoint's **own** `chat_template.jinja`, rendered
 locally, tokenized via the server's `/tokenize`, generated via
-`/v1/completions` (greedy, stops `[1, 106]` — the gateway's exact path):
+`/v1/completions` (greedy, stops `[1, 106]` — the gateway's exact path).
+Full 12-cell matrix over en/fa/ru/zh (`scripts/probe_direction_matrix.py`):
 
 | requested | output | verdict |
 |---|---|---|
 | en → fa | Persian | ✓ |
 | en → ru | Russian (slightly rough) | ✓ |
-| en → de | German | ✓ |
+| en → zh | Chinese | ✓ |
 | ru → fa | Persian | ✓ |
 | zh → fa | Persian | ✓ |
+| zh → ru | Russian (rough) | ✓ (unexpected) |
 | fa → en | **Persian — near-verbatim echo of the input** | ✗ |
 | fa → ru | **Persian — echo** | ✗ |
+| fa → zh | **Persian — echo** | ✗ |
 | ru → en | **Russian — echo** | ✗ |
+| ru → zh | **Persian — wrong third language** | ✗ |
 | zh → en | **Chinese — echo** | ✗ |
 
-The pattern is exact and structured, not random degradation:
+The reliable pattern (greedy, reproducible):
 
 - **target = fa** → always correct, from any source;
 - **source = en** → target honored for any active language;
-- **source ≠ en and target ≠ fa** → the model **reproduces the source
-  language** (paraphrase-level edits, no translation).
+- **source = fa** → *always* Persian, whatever the target (echo);
+- **source ∈ {ru, zh} and target ≠ fa** → **unreliable**: zh→ru happened to
+  work, but ru→en and zh→en echo the source and ru→zh answers in Persian.
+  Treat every such cell as unsupported — the serving matrix
+  (`_pair_supported`) deliberately keeps only the reliable cells.
 
 Two phrasings to retire:
 
@@ -192,15 +199,19 @@ predicted direction). Because domain gain and the directional prior live in
 the **same** low-rank delta, one global λ cannot separate them — but it can
 trade them, and the trade may be acceptable:
 
-**Experiment (GPU host, cheap):**
-1. Add a `--merge-scale` flag to `scripts/merge_lora_adapter.py` (multiply
-   the adapter delta before adding it; everything else unchanged).
-2. Produce merges at λ ∈ {1.0, 0.75, 0.5, 0.25}.
-3. Serve each (or score offline) and run:
-   - the 8-cell direction matrix of §1 (must be all-✓ on the cells the
-     deployment serves),
-   - a small en→fa domain sample from `data/splits/test.jsonl` (MetricX or
-     COMET) to track the domain gain vs λ.
+**Experiment (GPU host, cheap) — tooling exists, two commands per λ:**
+1. `python scripts/merge_lora_adapter.py <adapter> <out-lambda> \
+   --merge-scale <λ>` (damps `LoraLayer.scaling` before
+   `merge_and_unload`; records `merge_scale` in `merge_metadata.json`).
+2. Serve each merge (e.g. `vllm serve <out-lambda> --served-model-name
+   translategemma-lambda`) and probe it:
+   `python scripts/probe_direction_matrix.py --vllm-url <…>/v1 \
+   --model <name> --tokenizer-dir <dir with chat_template.jinja>` —
+   judges every (src, tgt) cell by Unicode script (PASS / ECHO / WRONG /
+   MIXED) and exits 0 iff every *supported* cell (en → any, <non-en> → fa)
+   lands in the target script.
+3. Also track a small en→fa domain sample from `data/splits/test.jsonl`
+   (MetricX or COMET) against λ, to see the domain gain side of the trade.
 4. Pick the largest λ whose direction matrix is clean, *if* its en→fa
    domain score is still meaningfully above base.
 

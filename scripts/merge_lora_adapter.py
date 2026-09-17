@@ -31,6 +31,13 @@ Run it as a plain single process, never under `accelerate launch`: merging is an
 elementwise weight update, so N ranks would each redo the whole merge and race to
 write the same output directory. Multiple GPUs help only when one cannot hold the
 model, which is what `--device auto` is for.
+
+`--merge-scale` folds in a damped delta, W <- W + scale * (alpha/r) * B@A, i.e.
+a linear interpolation between the fully merged checkpoint (scale 1.0) and the
+base model (scale -> 0). That is task-vector scaling: it trades fine-tune
+specialization for the base model's general behaviour, which is how you scan
+for a merge that keeps the domain gain without the behaviour the adapter broke.
+See docs/2026-09-17_finetune_direction_forgetting_analysis.md (Option A).
 """
 
 from __future__ import annotations
@@ -51,6 +58,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from peft import PeftModel
+from peft.tuners.lora.layer import LoraLayer
 from transformers import AutoModelForCausalLM, AutoProcessor
 
 from logging_utils import console, logger
@@ -115,7 +123,24 @@ def parse_args():
         action="store_true",
         help="Allow writing into a non-empty output directory.",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--merge-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Multiply the LoRA delta by this factor before folding it in "
+            "(W <- W + scale * (alpha/r) * B@A). 1.0 is the standard merge; "
+            "a value in (0, 1) interpolates toward the base model, trading "
+            "fine-tune specialization for the base model's general behaviour. "
+            "Used to scan for a merge that keeps the domain gain without the "
+            "behaviour the adapter broke; see "
+            "docs/2026-09-17_finetune_direction_forgetting_analysis.md."
+        ),
+    )
+    args = parser.parse_args()
+    if not 0.0 < args.merge_scale <= 1.0:
+        parser.error("--merge-scale must be in (0, 1]; 0 would just copy the base model.")
+    return args
 
 
 def resolve_adapter_dir(adapter_dir):
@@ -199,6 +224,7 @@ def write_merge_metadata(output_dir, adapter_dir, base_model_id, args, adapter_c
         "lora_r": adapter_config.get("r"),
         "lora_alpha": adapter_config.get("lora_alpha"),
         "target_modules": adapter_config.get("target_modules"),
+        "merge_scale": args.merge_scale,
     }
     path = output_dir / "merge_metadata.json"
     with open(path, "w", encoding="utf-8") as handle:
@@ -216,6 +242,8 @@ def summarize(adapter_dir, output_dir, base_model_id, args, adapter_config):
     table.add_row("Dtype", args.dtype)
     table.add_row("Merge device", args.device)
     table.add_row("LoRA r / alpha", f"{adapter_config.get('r')} / {adapter_config.get('lora_alpha')}")
+    if args.merge_scale != 1.0:
+        table.add_row("Merge scale (task vector)", f"{args.merge_scale} of the full delta (1.0 = standard merge)")
     console.print(Panel(table, title="LoRA merge", border_style="cyan"))
 
 
@@ -265,6 +293,17 @@ def main():
         progress.update(task, advance=1, description="Applying adapter")
 
         model = PeftModel.from_pretrained(model, str(adapter_dir))
+        if args.merge_scale != 1.0:
+            # Every LoRA layer folds in `scaling * B@A`; damping the scaling
+            # damps the whole delta uniformly (task-vector scaling).
+            scaled = 0
+            for module in model.modules():
+                if isinstance(module, LoraLayer):
+                    module.scaling = module.scaling * args.merge_scale
+                    scaled += 1
+            if scaled == 0:
+                raise RuntimeError("No LoRA layers found to scale; nothing was merged at the requested scale.")
+            logger.info("Damped %d LoRA layer(s) by %.3f before merging", scaled, args.merge_scale)
         progress.update(task, advance=1, description="Merging adapter into base weights")
 
         # merge_and_unload returns the underlying transformers model with the
