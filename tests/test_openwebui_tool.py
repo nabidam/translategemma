@@ -520,13 +520,31 @@ class TestLanguages:
             module,
             text="Some text here to translate ok",
             source_lang="en",
+            target_lang="ru",
+            __messages__=[],
+            __files__=[],
+            __user__={"valves": {"source_lang": "fa", "target_lang": "zh"}},
+        )
+        assert calls[0]["source_lang"] == "en"
+        assert calls[0]["target_lang"] == "ru"
+
+    def test_legacy_pair_args_lose_to_user_valves(self, monkeypatch):
+        # The exact legacy (en, fa) pair from a stale model call is read as
+        # "auto" — so a deliberate personal valve pin wins over it.
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        _run(
+            module,
+            text="Some text here to translate ok",
+            source_lang="en",
             target_lang="fa",
             __messages__=[],
             __files__=[],
             __user__={"valves": {"source_lang": "ru", "target_lang": "zh"}},
         )
-        assert calls[0]["source_lang"] == "en"
-        assert calls[0]["target_lang"] == "fa"
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "zh"
 
     def test_russian_text_without_target_returns_guide(self, monkeypatch):
         module = _load_tool(monkeypatch)
@@ -597,6 +615,75 @@ class TestLanguages:
         out = _run(module, text="to German", __messages__=[], __files__=[])
         assert calls == []
         assert "German" in out and "not an active language" in out
+
+    def test_stale_model_default_pair_read_as_auto(self, monkeypatch):
+        # A base model still running a pre-2.6 system prompt passes the old
+        # default pair (en, fa) on every call. Read literally it pins
+        # Persian input to an English source; the tool must read it as auto.
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        fa_doc = "زبان فارسی یکی از زیباترین زبان‌های جهان است و دارای آواهای منحصربه‌فردی می‌باشد."
+        messages = [
+            {"role": "user", "content": fa_doc},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "function": {"name": "translate", "arguments": "{}"}}]},
+        ]
+        _run(
+            module,
+            text="",
+            source_lang="en",
+            target_lang="fa",
+            __messages__=messages,
+            __files__=[],
+        )
+        assert calls[0]["source_lang"] == "fa"
+        assert calls[0]["target_lang"] == "en"
+
+    def test_user_directive_beats_stale_model_args(self, monkeypatch):
+        # The user asked for English in their own words; the old-prompt
+        # model still passes target_lang="fa". The user's words win.
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        ru_doc = "Это довольно длинное русское предложение для надёжного определения языка."
+        messages = [
+            {"role": "user", "content": ru_doc},
+            {"role": "assistant", "content": "guide..."},
+            {"role": "user", "content": "to English"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "function": {"name": "translate", "arguments": "{}"}}]},
+        ]
+        _run(
+            module,
+            text="to English",
+            source_lang="en",
+            target_lang="fa",
+            __messages__=messages,
+            __files__=[],
+        )
+        assert calls[0]["text"] == ru_doc
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "en"
+
+    def test_legacy_user_valve_pair_reads_as_auto(self, monkeypatch):
+        # Personal valves saved pre-2.6 kept the old default pair; with a
+        # directive present the user's words still win, without one the pair
+        # must read as auto (Persian input flips to English).
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        fa_doc = "زبان فارسی یکی از زیباترین زبان‌های جهان است و دارای آواهای منحصربه‌فردی می‌باشد."
+        _run(
+            module,
+            text="",
+            __messages__=[
+                {"role": "user", "content": fa_doc},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "function": {"name": "translate", "arguments": "{}"}}]},
+            ],
+            __files__=[],
+            __user__={"valves": {"source_lang": "en", "target_lang": "fa"}},
+        )
+        assert calls[0]["source_lang"] == "fa"
+        assert calls[0]["target_lang"] == "en"
 
 
 class TestSanitization:

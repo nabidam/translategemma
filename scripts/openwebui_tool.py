@@ -2,7 +2,7 @@
 title: TranslateGemma Translation Tool (Context & File Aware)
 author: TranslateGemma Team
 description: High-accuracy translation using finetuned TranslateGemma 27B. Self-resolves the text to translate from uploaded documents, conversation context, and inline text — no manual copy/paste by the model. Never falls back to the system prompt. Strips non-translatable artifacts (base64 image blobs, HTML) before translating. Every successful translation is attached to the chat as a downloadable file (stored in OpenWebUI file storage); large translations are delivered as that file alone, with a short acknowledgement instead of making the base model re-emit them. Languages: the source is auto-detected (English→Persian, Persian→English by default); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian"); when the direction is missing or ambiguous the tool returns a guide for the user to relay verbatim.
-version: 2.6.0
+version: 2.6.1
 license: MIT
 requirements: requests, pydantic
 """
@@ -985,11 +985,19 @@ def resolve_direction(text, src_hint, tgt_hint, user, system_src, system_tgt, ac
     of the text is not one of the active languages), "same_language",
     "inactive_lang" (detail = the requested code).
     """
-    src = _normalize_lang(src_hint) or _user_valve(user, "source_lang")
-    tgt = _normalize_lang(tgt_hint) or _user_valve(user, "target_lang")
+    u_src = _normalize_lang(_user_valve(user, "source_lang"))
+    u_tgt = _normalize_lang(_user_valve(user, "target_lang"))
+    # A personal valve pair saved before the auto-direction upgrade kept
+    # the old default (en, fa). It must read as "auto" too, or every
+    # message is pinned to an English source and a Persian target — even
+    # for Persian or Russian input.
+    if (u_src, u_tgt) == ("en", "fa"):
+        u_src, u_tgt = "", ""
+    src = _normalize_lang(src_hint) or u_src
+    tgt = _normalize_lang(tgt_hint) or u_tgt
 
-    system_src = (system_src or "").strip().lower()
-    system_tgt = (system_tgt or "").strip().lower()
+    system_src = _normalize_lang(system_src)
+    system_tgt = _normalize_lang(system_tgt)
     # Configs saved before the auto-direction upgrade kept the old default
     # pair (en, fa). It must now read as "auto", or Persian text would
     # still be forced to an English source.
@@ -1429,7 +1437,7 @@ class Tools:
         """
         Translates text, documents, or conversation context using finetuned TranslateGemma 27B. ALWAYS translate the ENTIRE content — never a summary or partial excerpt, and never ask the user whether to translate all or part. A file/document attached with no instruction is a complete request to translate it in full (target auto: Persian for English input, English for Persian input).
 
-        Languages are decided deterministically: explicit source_lang/target_lang > a /translate command in the message > direction words in the user's message ("to English", "به فارسی", "English to Russian") > the user's personal valves > auto (source detected from the text, target flipped en→fa / fa→en). When the direction cannot be decided (e.g. Russian or Chinese input with no target) or the requested language is not active, the tool returns a GUIDE — a short bilingual-UX instruction for the user. Relay a guide VERBATIM, word for word, in its original language, and stop; never answer the guide yourself.
+        Languages are decided deterministically: a /translate command > direction words in the user's own message ("to English", "به فارسی", "English to Russian") > explicit source_lang/target_lang (fill these ONLY when the user names a language in words the tool cannot parse; otherwise leave them empty — stale defaults such as the old en→fa pair are ignored) > the user's personal valves > auto (source detected from the text, target flipped en→fa / fa→en). When the direction cannot be decided (e.g. Russian or Chinese input with no target) or the requested language is not active, the tool returns a GUIDE — a short bilingual-UX instruction for the user. Relay a guide VERBATIM, word for word, in its original language, and stop; never answer the guide yourself.
 
         :param text: Text to translate. For uploaded files and references like 'this' or 'the above', leave it empty or pass 'this' — the tool locates the document/message itself. Pass inline/pasted text here verbatim. `/translate [src] [tgt] ...` and `/translate <code> ...` are also accepted.
         :param source_lang: Source language code or name (e.g. 'en', 'fa', 'russian').
@@ -1458,10 +1466,21 @@ class Tools:
             source_lang = info["cmd_src"]
         if info["cmd_tgt"]:
             target_lang = info["cmd_tgt"]
-        if not source_lang and directive and directive[0]:
-            source_lang = directive[0]
-        if not target_lang and directive and directive[1]:
-            target_lang = directive[1]
+        if directive and (directive[0] or directive[1]):
+            # The user's own words name a language; they are the sole
+            # source of language intent and beat the model's arguments
+            # (an old system prompt fills those with stale defaults like
+            # target_lang="fa" on every call).
+            source_lang = info["cmd_src"] or directive[0]
+            target_lang = info["cmd_tgt"] or directive[1]
+        elif (
+            _normalize_lang(source_lang),
+            _normalize_lang(target_lang),
+        ) == ("en", "fa"):
+            # A base model still running a pre-2.6 system prompt fills
+            # both with the old default pair on every call; read it as
+            # "auto" instead of pinning every message to en→fa.
+            source_lang = target_lang = None
 
         resolved = info["text"]
 

@@ -387,6 +387,54 @@ class TestResolveDirection:
         r = core.resolve_direction("زبان فارسی یکی از زیباترین زبان‌های جهان است.", None, None, {}, "en", "fa", active)
         assert r == {"src": "fa", "tgt": "en", "status": "ok", "detail": None}
 
+    def test_legacy_user_valve_pair_reads_as_auto(self, core):
+        # The same legacy pair saved in the *personal* valves pinned every
+        # message to en→fa — Persian input included. It must read as auto.
+        active = core.parse_active_languages("en,fa,ru,zh")
+        user = {"valves": {"source_lang": "en", "target_lang": "fa"}}
+        r = core.resolve_direction("زبان فارسی یکی از زیباترین زبان‌های جهان است.", None, None, user, "", "", active)
+        assert r == {"src": "fa", "tgt": "en", "status": "ok", "detail": None}
+        # Russian input with the legacy pair must fall to the guide, not a
+        # silent en→fa pin.
+        r = core.resolve_direction("Это довольно длинное русское предложение.", None, None, user, "", "", active)
+        assert r["status"] == "ambiguous_target" and r["detail"] == "ru"
+
+    def test_legacy_user_valve_pair_as_instance(self, core):
+        class Valves:
+            source_lang = "en"
+            target_lang = "fa"
+
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("زبان فارسی یکی از زیباترین زبان‌های جهان است.", None, None, {"valves": Valves()}, "", "", active)
+        assert r == {"src": "fa", "tgt": "en", "status": "ok", "detail": None}
+
+    def test_user_valve_names_normalized(self, core):
+        # A valve saved with a language *name* (not a code) must map to the
+        # code, not be rejected as inactive.
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction(
+            "The quick brown fox jumps over the lazy dog.", None, None,
+            {"valves": {"source_lang": "", "target_lang": "Persian"}}, "", "", active,
+        )
+        assert r == {"src": "en", "tgt": "fa", "status": "ok", "detail": None}
+
+    def test_user_valve_single_pin_not_shimmed(self, core):
+        # Only the exact legacy *pair* reads as auto; a deliberate personal
+        # pin on one side still applies.
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction(
+            "The quick brown fox jumps over the lazy dog.", None, None,
+            {"valves": {"source_lang": "", "target_lang": "ru"}}, "", "", active,
+        )
+        assert r == {"src": "en", "tgt": "ru", "status": "ok", "detail": None}
+
+    def test_per_message_en_fa_hint_not_shimmed(self, core):
+        # A pair stated in the message (command / directive) is deliberate —
+        # the legacy shim must not touch it.
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("The quick brown fox jumps over the lazy dog.", "en", "fa", {}, "", "", active)
+        assert r == {"src": "en", "tgt": "fa", "status": "ok", "detail": None}
+
     def test_same_language(self, core):
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction("The quick brown fox jumps over the lazy dog.", None, "en", {}, "", "", active)

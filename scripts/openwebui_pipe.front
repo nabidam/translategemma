@@ -2,7 +2,7 @@
 title: TranslateGemma Translation Pipe (Deterministic)
 author: TranslateGemma Team
 description: Select this pipe as the model and every message becomes a translation request. Files, pasted text, and references like "translate this" are resolved deterministically, the document never touches a chat LLM (no context overflow, no chatty replies, nothing re-emitted), the full structured translation is streamed back as the reply, and it is attached as a downloadable file. Languages: the source is auto-detected (English→Persian, Persian→English by default); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian") and the pipe guides them — in their language — whenever the direction is missing or ambiguous.
-version: 1.1.0
+version: 1.1.1
 license: MIT
 requirements: requests, pydantic
 """

@@ -425,6 +425,46 @@ class TestDirection:
         )
         assert calls[0]["target_lang"] == "ru"
 
+    def test_legacy_user_valve_pair_reads_as_auto(self, monkeypatch):
+        # Personal valves saved in the pre-2.6 era kept the old default
+        # pair (en, fa); read literally they pin EVERY message — Persian
+        # and Russian input included — to English→Persian.
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        user = {"id": "u1", "valves": {"source_lang": "en", "target_lang": "fa"}}
+        _run_pipe(
+            module,
+            body={"messages": [user_msg(self.FA_DOC)], "stream": False},
+            __user__=user,
+        )
+        assert calls[0]["source_lang"] == "fa"
+        assert calls[0]["target_lang"] == "en"
+        # Russian input with the legacy pair: no target named → guide, not
+        # a silent en→fa pin.
+        calls.clear()
+        out = _run_pipe(
+            module,
+            body={"messages": [user_msg(self.RU_DOC)], "stream": False},
+            __user__=user,
+        )
+        assert calls == []
+        assert "Russian" in out
+
+    def test_user_valve_name_normalized(self, monkeypatch):
+        # A personal valve saved with a language name, not a code, maps to
+        # the code instead of being rejected as inactive.
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        _run_pipe(
+            module,
+            body={"messages": [user_msg(self.EN_DOC)], "stream": False},
+            __user__={"id": "u1", "valves": {"target_lang": "Persian"}},
+        )
+        assert calls[0]["source_lang"] == "en"
+        assert calls[0]["target_lang"] == "fa"
+
 
 class TestDelivery:
     def test_success_attached_to_message(self, monkeypatch):

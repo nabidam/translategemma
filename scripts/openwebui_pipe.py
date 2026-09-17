@@ -2,7 +2,7 @@
 title: TranslateGemma Translation Pipe (Deterministic)
 author: TranslateGemma Team
 description: Select this pipe as the model and every message becomes a translation request. Files, pasted text, and references like "translate this" are resolved deterministically, the document never touches a chat LLM (no context overflow, no chatty replies, nothing re-emitted), the full structured translation is streamed back as the reply, and it is attached as a downloadable file. Languages: the source is auto-detected (English→Persian, Persian→English by default); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian") and the pipe guides them — in their language — whenever the direction is missing or ambiguous.
-version: 1.1.0
+version: 1.1.1
 license: MIT
 requirements: requests, pydantic
 """
@@ -985,11 +985,19 @@ def resolve_direction(text, src_hint, tgt_hint, user, system_src, system_tgt, ac
     of the text is not one of the active languages), "same_language",
     "inactive_lang" (detail = the requested code).
     """
-    src = _normalize_lang(src_hint) or _user_valve(user, "source_lang")
-    tgt = _normalize_lang(tgt_hint) or _user_valve(user, "target_lang")
+    u_src = _normalize_lang(_user_valve(user, "source_lang"))
+    u_tgt = _normalize_lang(_user_valve(user, "target_lang"))
+    # A personal valve pair saved before the auto-direction upgrade kept
+    # the old default (en, fa). It must read as "auto" too, or every
+    # message is pinned to an English source and a Persian target — even
+    # for Persian or Russian input.
+    if (u_src, u_tgt) == ("en", "fa"):
+        u_src, u_tgt = "", ""
+    src = _normalize_lang(src_hint) or u_src
+    tgt = _normalize_lang(tgt_hint) or u_tgt
 
-    system_src = (system_src or "").strip().lower()
-    system_tgt = (system_tgt or "").strip().lower()
+    system_src = _normalize_lang(system_src)
+    system_tgt = _normalize_lang(system_tgt)
     # Configs saved before the auto-direction upgrade kept the old default
     # pair (en, fa). It must now read as "auto", or Persian text would
     # still be forced to an English source.
