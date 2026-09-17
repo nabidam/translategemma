@@ -247,13 +247,73 @@ search, not a fix.
    base attention routing survives.
 4. **Gate the release** (Section 5) before any merge ships.
 
-### Option C — Hybrid serving (no retraining, keeps the best of both)
+### Option C — Hybrid serving (no retraining, keeps the best of both) — **chosen plan (2026-09-17)**
 
-Serve the merged model for the pairs it is good at (en→fa domain, →fa in
-general) and the **stock** `translategemma-27b-it` for the rest (it supports
-all 55 languages both directions — its own card's example is a non-English
-source, cs→de-DE). Cost: a second 27B deployment (VRAM) and per-pair routing
-in the gateway (two upstreams; route on the validated matrix).
+The adapter (or its merge) answers where it is good; the **stock base model**
+answers everything else. The base is `google/translategemma-12b-it` —
+confirmed by the adapter's `adapter_config.json:base_model_name_or_path`
+(this section originally said 27b; that was wrong) — and it supports all 55
+languages in both directions (the model card's own example is a non-English
+source, cs→de-DE). So every pair the merged model breaks simply goes to the
+base.
+
+One routing fact dominates the design: **the adapter cannot do fa→en** (§1:
+it echoes Persian). "Bidirectional EN-FA" therefore only works *through the
+routing itself*, not through the specialized endpoint:
+
+```
+en → fa            → adapter   (the one trained pair; the domain gain lives here)
+everything else    → base      (fa → en, en → ru, ru → zh, ...)
+```
+
+The base must be exactly the one the adapter trained on (12b-it here); a
+mismatched base + adapter loads without error and answers in garbage.
+
+**Serving variant B (chosen): one instance — stock base + `--enable-lora`.**
+
+```
+vllm serve <base-12b-it-dir> \
+    --served-model-name translategemma \
+    --enable-lora --max-loras 1 --max-lora-rank 16 \
+    --lora-modules tg-fa=<adapter-dir> \
+    --trust-remote-code ...
+```
+
+`/v1/models` then lists both `translategemma` (base only) and `tg-fa`
+(base + adapter); the gateway picks the `model` name per direction
+(behind `TG_VLLM_MODEL_ADAPTER` in `api/`; unset = today's single-model
+behaviour, so cutover is a config change and rollback is unsetting it).
+Memory ≈ one 12B deployment plus a few hundred MB of adapter — today's
+single-instance footprint. Variant A (two instances, merged + stock base)
+remains the fallback if vLLM's LoRA path misbehaves on this model; it costs
+a second weight copy, and the repo's `quantizer` compose service exists
+precisely to make two 12B models fit one GPU via FP8.
+
+**vLLM image (verified 2026-09-17 from source, `v0.13.0` tag):**
+`Gemma3ForConditionalGeneration` — the architecture TranslateGemma's
+config.json declares — implements `SupportsLoRA` in vLLM v0.13.0, and its
+`packed_modules_mapping` (`qkv_proj`, `gate_up_proj`) plus the plain
+`o_proj` / `down_proj` cover the adapter's all-linear target modules. The
+current v0.13 image can serve this hybrid; no image change is required.
+The `vllm/vllm-openai:qwen38` image also present on the GPU host is **not**
+used for it: it is a private build (image label
+`inferactinc/dev:wtn-3a09141-x86_64-cu13.0.1`, CUDA 13.0.1, built from
+commit 3a09141… which is absent from the public vllm repository), so its
+vLLM version and diff cannot be audited here, and it buys nothing for
+Gemma3. If the v0.13 LoRA path fails at runtime, trying qwen38 is the
+fallback test, not the plan.
+
+**Pre-cutover gate (extends §5):**
+1. `scripts/probe_direction_matrix.py --model tg-fa` → en→fa (and every
+   →fa cell kept on the adapter) PASS; `--model translategemma` → all 12
+   cells PASS — this also proves the stock base is fully bidirectional on
+   *this* vLLM build.
+2. Adapter fidelity: greedy en→fa outputs of `tg-fa` ≈ the current
+   `/merged` on a sample from `data/splits/test.jsonl` (gate check 3, now
+   reading "adapter ≈ merge" instead of "merge ≈ base+adapter").
+3. fa→en via the base: probe verdict plus an eyeball of ~10 samples.
+4. p50/p99 latency: adapter path vs merged path (the per-request LoRA
+   overhead), base path vs today.
 
 ### Option D — Accept and guard (done)
 
@@ -302,6 +362,9 @@ hand-assumed, and `/model-info` can expose it.
   cause is the single-direction corpus, not the adaptation method.
 - "The model ignores the language codes": false — it obeys them in
   (source=en) ∨ (target=fa); see the matrix in §1.
+- Option C's "stock `translategemma-27b-it`": false — the adapter's
+  `adapter_config.json` records `base_model_name_or_path` as
+  `google/translategemma-12b-it`. The hybrid base must be that exact model.
 
 ## References
 

@@ -15,6 +15,25 @@
     --served-model-name translategemma --trust-remote-code ...`); model root
     inside it: `/merged` (the SFT-merged checkpoint). Probe with
     `curl localhost:50003/v1/models`.
+  - The checkpoint family is **12B**: the adapter's `adapter_config.json`
+    records `base_model_name_or_path = google/translategemma-12b-it`
+    (checked 2026-09-17). Any hybrid/second deployment must use that exact
+    base.
+  - The GPU host also has `vllm/vllm-openai:qwen38`. Do NOT use it for this
+    stack: private build (label `inferactinc/dev:wtn-3a09141`, CUDA 13.0.1,
+    commit absent from the public vllm repo → unauditable), no benefit for
+    Gemma3. The deployed v0.13 image already supports what the hybrid needs:
+    `Gemma3ForConditionalGeneration` implements `SupportsLoRA` in v0.13.0
+    source, with a packed-module mapping covering the adapter's all-linear
+    targets.
+  - **Hybrid serving (in flight, branch `feat/hybrid-adapter-serving`)**:
+    one instance, stock base + `--enable-lora --max-loras 1 --max-lora-rank
+    16 --lora-modules tg-fa=<adapter-dir>`; `/v1/models` lists `translategemma`
+    (base) and `tg-fa` (base+adapter). Gateway routes per direction behind
+    `TG_VLLM_MODEL_ADAPTER` (unset = today's single-model behaviour):
+    en→fa → adapter, everything else (incl. fa→en, which the adapter CANNOT
+    do — it echoes Persian) → base. Details + pre-cutover gate:
+    `docs/2026-09-17_finetune_direction_forgetting_analysis.md` §Option C.
   - The chat template lives in a **standalone `/merged/chat_template.jinja`**
     file — `tokenizer_config.json` carries no `chat_template` key. Any local
     tokenizer copy for the gateway must include that jinja file, or
@@ -26,9 +45,12 @@
     the source language (fa→en, fa→ru, ru→en, zh→en all echo the input);
     Persian output works from any source (ru→fa, zh→fa). "Always translates
     to Persian" from Persian input is this model limit, not an API bug.
-    Root cause, mechanism, and fix options (merge-scale scan, mirror-data
-    retrain + replay, hybrid serving, release gate):
-    `docs/2026-09-17_finetune_direction_forgetting_analysis.md`.
+     Root cause, mechanism, and fix options (merge-scale scan, mirror-data
+     retrain + replay, hybrid serving, release gate):
+     `docs/2026-09-17_finetune_direction_forgetting_analysis.md`. The
+     routing fix (hybrid serving: en→fa on the adapter, all other pairs on
+     the stock 12b base) is in flight on branch `feat/hybrid-adapter-serving`;
+     until that cutover the limit stands.
 - The gateway (`api/`) is a **light** service — it holds only the tokenizer
   and renders prompts, no weights — so it can run on this machine against the
   forwarded vLLM (see `api/.env.example`; set the two `TG_VLLM_*` values above
