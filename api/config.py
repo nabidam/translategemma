@@ -26,12 +26,18 @@ class System(StrEnum):
     """Which system the upstream answers as.
 
     One vLLM server holds one set of weights, so one gateway serves exactly one
-    system. The distinction is not cosmetic: the two are prompted differently
+    system — with one exception: hybrid serving (see `vllm_adapter_model`),
+    where the upstream is a stock base that also loads this repository's SFT
+    adapter as a LoRA module, and the gateway routes per direction via
+    `route_system`.
+
+    The distinction is not cosmetic: the two systems are prompted differently
     (see `use_training_rendering`), and a translation is only attributable to a
     checkpoint if the server states which of the two it is.
 
-    To compare the two, run a gateway and a vLLM per system. There is no
-    in-process adapter toggle any more: the weights are not in this process.
+    To compare the two without hybrid serving, run a gateway and a vLLM per
+    system. There is no in-process adapter toggle: the weights are not in this
+    process.
     """
 
     BASE = "base"
@@ -61,6 +67,14 @@ class Settings(BaseSettings):
     vllm_base_url: str = "http://translategemma-vllm:8000/v1"
     # Must match vLLM's --served-model-name.
     vllm_model: str = "model"
+    # Hybrid serving (docs/2026-09-17_finetune_direction_forgetting_analysis.md,
+    # Option C): the same upstream also loads the SFT adapter as a LoRA module
+    # (`vllm serve <base> --enable-lora --lora-modules <name>=<adapter-dir>`),
+    # listed by /v1/models under `<name>`. Requests the adapter answers carry
+    # this model name; every other request carries vllm_model. Unset (the
+    # default) = today's single-model upstream, and nothing here changes.
+    # Setting it implies served_system is "base" — see _validate_and_resolve.
+    vllm_adapter_model: str | None = None
     vllm_api_key: str | None = None
     # Seconds. A cold vLLM still compiling CUDA graphs, or a 512-token
     # generation on a busy server, both live well inside this.
@@ -153,7 +167,9 @@ class Settings(BaseSettings):
     cors_allow_methods: list[str] | str = ["*"]
     cors_allow_headers: list[str] | str = ["*"]
 
-    @field_validator("adapter_path", "tokenizer_path", "vllm_api_key", mode="before")
+    @field_validator(
+        "adapter_path", "tokenizer_path", "vllm_adapter_model", "vllm_api_key", mode="before"
+    )
     @classmethod
     def _convert_empty_str_to_none(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
@@ -181,6 +197,18 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_and_resolve(self):
+        if self.vllm_adapter_model is not None and self.served_system is not System.BASE:
+            # A base+LoRA upstream's primary weights are the stock base. If the
+            # label said "adapter", every non-routed request would go to the
+            # base's model name but be rendered after the training prompt —
+            # the silent off-distribution query
+            # docs/2026-08-10_adapter_degeneration_analysis.md exists to
+            # prevent.
+            raise ValueError(
+                "Hybrid serving (TG_VLLM_MODEL_ADAPTER set) fronts a stock base "
+                "with the SFT adapter as a LoRA module, so TG_SERVED_SYSTEM "
+                f"must be 'base'; got {self.served_system!s}."
+            )
         # Only the path this process actually opens is checked against the
         # filesystem. The gateway reads a tokenizer and a chat template, so when
         # TG_TOKENIZER_PATH names where those live, TG_BASE_MODEL_ID is a label
@@ -209,6 +237,30 @@ class Settings(BaseSettings):
             if system is System.ADAPTER
             else self.base_use_training_rendering
         )
+
+    def route_system(self, source_lang: str, target_lang: str) -> System:
+        """Which system answers a direction.
+
+        In hybrid serving only en→fa goes to the adapter: it is the one
+        direction the SFT adapter is verified for, and the one where the
+        domain gain lives. fa→en is deliberately NOT one of them — the
+        adapter cannot do it (it echoes Persian; see
+        docs/2026-09-17_finetune_direction_forgetting_analysis.md, section 1)
+        — and every other pair goes to the stock base, which does all 55
+        languages both ways. Without an adapter configured the gateway is
+        single-system and every direction goes to served_system, as before.
+
+        The rule is deliberately this small; widening it (e.g. every →fa to
+        the adapter, which the verified matrix also allows) is a one-line
+        change once the widened cells pass the pre-cutover gate.
+        """
+        if (
+            self.vllm_adapter_model is not None
+            and source_lang == "en"
+            and target_lang == "fa"
+        ):
+            return System.ADAPTER
+        return self.served_system
 
 
 def _resolve_local_checkpoint(value: str, env_name: str) -> str:

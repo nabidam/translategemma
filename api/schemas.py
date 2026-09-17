@@ -14,11 +14,14 @@ class TranslationOptions(BaseModel):
     system: System | None = Field(
         default=None,
         description=(
-            "Assert which system answers: 'base' or 'adapter'. A gateway fronts "
-            "one vLLM, which holds one set of weights, so this selects nothing "
-            "-- it fails the request with 400 when it disagrees with "
-            "TG_SERVED_SYSTEM, rather than silently answering as the other "
-            "system. Omit it to accept whatever this deployment serves."
+            "Assert which system answers: 'base' or 'adapter'. The deployment "
+            "routes each direction to a system (single-model upstreams answer "
+            "everything as TG_SERVED_SYSTEM; hybrid upstreams serve en→fa with "
+            "the adapter and every other direction with the base), so this "
+            "selects nothing -- it fails the request with 400 when it disagrees "
+            "with the system serving the requested direction, rather than "
+            "silently answering as the other system. Omit it to accept whatever "
+            "this deployment serves."
         ),
     )
     source_lang: str | None = Field(
@@ -130,6 +133,12 @@ class ModelInfoResponse(BaseModel):
 
     base_model_id: str
     served_system: System
+    # The vLLM model names the two systems answer under. adapter_model is the
+    # LoRA module name in a hybrid deployment (null when the upstream is a
+    # single model): a response's `system` plus these names attributes the
+    # text to the exact weights that generated it.
+    vllm_model: str
+    adapter_model: str | None = None
     adapter_path: str | None
     # The vLLM that generated the text, as "vllm:<base url>".
     upstream: str

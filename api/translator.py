@@ -327,9 +327,10 @@ class TranslationEngine:
         settings = self.settings
         tokenizer_path = settings.resolved_tokenizer_path
         logger.info(
-            "Gateway starting: upstream=%s model=%s tokenizer=%s",
+            "Gateway starting: upstream=%s model=%s adapter_model=%s tokenizer=%s",
             settings.vllm_base_url,
             settings.vllm_model,
+            settings.vllm_adapter_model,
             tokenizer_path,
         )
 
@@ -577,7 +578,7 @@ class TranslationEngine:
         """
         if not self.is_loaded:
             raise RuntimeError("Gateway is not ready.")
-        if system is not self.settings.served_system:
+        if not self._system_allowed(system):
             raise ValueError(
                 f"System {system!r} is not what this upstream serves "
                 f"({self.settings.served_system})."
@@ -662,10 +663,13 @@ class TranslationEngine:
             prompt_ids[start : start + batch_size]
             for start in range(0, len(prompt_ids), batch_size)
         ]
+        # One request is one direction, so one system, so one model name for
+        # every chunk of it.
+        model_name = self._model_name_for(system)
         # Chunks are independent requests dispatched at once; vLLM merges them
         # with every other in-flight request into its own running batch.
         results = await asyncio.gather(
-            *(self._complete(chunk, max_new_tokens) for chunk in chunks)
+            *(self._complete(chunk, max_new_tokens, model_name) for chunk in chunks)
         )
         return [text for chunk_texts in results for text in chunk_texts]
 
@@ -698,6 +702,30 @@ class TranslationEngine:
             self.processor, user_messages, self.settings.use_training_rendering(system)
         )
         return self.processor.tokenizer(prompts, add_special_tokens=False)["input_ids"]
+
+    def _system_allowed(self, system: System) -> bool:
+        """The systems this upstream can answer.
+
+        A single-model upstream is one system. A hybrid upstream (stock base
+        plus the SFT adapter as a LoRA module, see config.route_system) is
+        both: the adapter answers under its module name, the base under
+        vllm_model.
+        """
+        allowed = {self.settings.served_system}
+        if self.settings.vllm_adapter_model is not None:
+            allowed.add(System.ADAPTER)
+        return system in allowed
+
+    def _model_name_for(self, system: System) -> str:
+        """The vLLM model name a system's requests carry.
+
+        The base always answers under vllm_model; the adapter answers under
+        its LoRA module name in a hybrid upstream, and under vllm_model
+        otherwise (a single-model upstream serves one name for everything).
+        """
+        if system is System.ADAPTER and self.settings.vllm_adapter_model is not None:
+            return self.settings.vllm_adapter_model
+        return self.settings.vllm_model
 
     def _sampling_params(self, max_new_tokens: int) -> dict:
         """The decoding settings, in vLLM's vocabulary.
@@ -738,9 +766,11 @@ class TranslationEngine:
             params.update(temperature=0.0, top_p=1.0, top_k=-1)
         return params
 
-    async def _complete(self, prompt_ids: list[list[int]], max_new_tokens: int) -> list[str]:
+    async def _complete(
+        self, prompt_ids: list[list[int]], max_new_tokens: int, model_name: str
+    ) -> list[str]:
         payload = {
-            "model": self.settings.vllm_model,
+            "model": model_name,
             "prompt": prompt_ids,
             **self._sampling_params(max_new_tokens),
         }

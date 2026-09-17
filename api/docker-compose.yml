@@ -8,6 +8,10 @@ x-tg-environment: &tg-environment
   # published VLLM_PORT below is for humans and benchmarks, not for the API.
   TG_VLLM_BASE_URL: ${TG_VLLM_BASE_URL:-http://translategemma-vllm:8000/v1}
   TG_VLLM_MODEL: ${SERVED_MODEL_NAME:-model}
+  # Hybrid serving: the adapter's LoRA module name (vLLM lists it in /v1/models).
+  # en->fa goes there, every other direction to TG_VLLM_MODEL. Empty (default)
+  # = single-model upstream. Requires TG_SERVED_SYSTEM=base.
+  TG_VLLM_MODEL_ADAPTER: ${TG_VLLM_MODEL_ADAPTER:-}
   TG_VLLM_TIMEOUT: ${TG_VLLM_TIMEOUT:-300}
   TG_VLLM_MAX_RETRIES: ${TG_VLLM_MAX_RETRIES:-2}
   TG_MAX_CONCURRENT_REQUESTS: ${TG_MAX_CONCURRENT_REQUESTS:-32}
@@ -97,6 +101,16 @@ services:
     # The image's own ENTRYPOINT is already `vllm serve`, but it is restated
     # here: a command that starts with `serve` would be appended to it and ask
     # vLLM to load a model named "serve".
+    #
+    # LORA_FLAGS is the hybrid-serving switch
+    # (docs/2026-09-17_finetune_direction_forgetting_analysis.md, Option C):
+    #   LORA_FLAGS="--enable-lora --max-loras 1 --max-lora-rank 16 --lora-modules tg-fa=/models/adapters/sft_final"
+    # together with MODEL_PATH=<the stock base the adapter trained on,
+    # google/translategemma-12b-it — NOT the merged checkpoint>,
+    # SERVED_MODEL_NAME=translategemma, TG_VLLM_MODEL_ADAPTER=tg-fa and
+    # TG_SERVED_SYSTEM=base. /v1/models then lists both translategemma (base)
+    # and tg-fa (base + adapter). Empty by default = today's single-model
+    # command, unchanged.
     entrypoint: ["vllm", "serve"]
     command: >
       ${MODEL_PATH:-/models/translategemma-12b-merged}
@@ -108,6 +122,7 @@ services:
       --dtype ${VLLM_DTYPE:-bfloat16}
       --served-model-name ${SERVED_MODEL_NAME:-model}
       --trust-remote-code
+      ${LORA_FLAGS:-}
     healthcheck:
       # Gates the API's start-up: loading a 12B checkpoint and capturing CUDA
       # graphs takes minutes, and until it is done every forwarded request 503s.

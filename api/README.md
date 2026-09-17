@@ -119,6 +119,31 @@ weights labelled as the base system: `TG_BASE_USE_TRAINING_RENDERING=true`.
 To compare base against adapter, run a gateway and a vLLM per system. There is
 no in-process adapter toggle: the weights are not in this process.
 
+### Hybrid serving: one vLLM, both systems
+
+The one-weights-per-vLLM rule has one supported exception. vLLM can load the
+SFT adapter as a **LoRA module** on top of the stock base
+(`--enable-lora --lora-modules tg-fa=<adapter-dir>`); `/v1/models` then lists
+both the base and `tg-fa`, and a request's `model` field selects between them.
+Pointing `TG_VLLM_MODEL_ADAPTER` at the module name turns the gateway hybrid:
+it routes **en→fa to the adapter and every other direction — including fa→en,
+which the adapter cannot do (it echoes Persian) — to the base**, and renders
+each side after the prompt that side was conditioned on. The stock base does
+all 55 languages both ways, so the pairs the SFT checkpoint breaks simply
+never touch it.
+
+Hybrid is a configuration change, not a code change, and unset
+`TG_VLLM_MODEL_ADAPTER` is exactly today's single-model behaviour — which is
+also the rollback. A hybrid gateway must be labelled `TG_SERVED_SYSTEM=base`
+(the upstream's primary weights are the base); the gateway refuses the
+combination at startup rather than silently mis-rendering the base side.
+Full design, capability matrix and pre-cutover gate:
+`docs/2026-09-17_finetune_direction_forgetting_analysis.md` (Option C).
+
+The `system` request field stays an assertion in both modes: in a hybrid
+deployment it must agree with the system that direction is routed to, or the
+request 400s.
+
 ## Endpoints
 
 | Method | Path               | Purpose                                                   |
@@ -160,6 +185,7 @@ annotated list. The ones that decide what is served:
 | ---------------------------- | ------------------------------------------ | --------------------------------------------------------------------- |
 | `TG_VLLM_BASE_URL`           | `http://translategemma-vllm:8000/v1`       | OpenAI-compatible base URL of the vLLM server.                         |
 | `TG_VLLM_MODEL`              | `model`                                    | Must match vLLM's `--served-model-name`.                               |
+| `TG_VLLM_MODEL_ADAPTER`      | unset                                      | Hybrid serving: the adapter's LoRA module name; en→fa goes there, everything else to `TG_VLLM_MODEL`. Requires `TG_SERVED_SYSTEM=base`. |
 | `TG_VLLM_TIMEOUT`            | `300`                                      | Seconds per upstream request.                                          |
 | `TG_VLLM_MAX_RETRIES`        | `2`                                        | Retries on connection errors and 5xx; 4xx is never retried.            |
 | `TG_MAX_CONCURRENT_REQUESTS` | `32`                                       | In-flight upstream requests across all callers.                        |

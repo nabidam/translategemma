@@ -88,21 +88,28 @@ class ResolvedOptions:
 def _resolve(options, settings: Settings) -> ResolvedOptions:
     """Apply server defaults to a request, rejecting a system this upstream is not.
 
-    `system` is an assertion, not a selector: one vLLM serves one set of weights.
-    A caller that names the other one is asking for a checkpoint this deployment
-    cannot produce, and gets a 400 rather than a translation from the wrong one.
+    `system` is an assertion, not a selector. The deployment routes each
+    direction to a system (Settings.route_system: in hybrid serving en→fa goes
+    to the adapter, everything else to the base; otherwise every direction goes
+    to the single served system). A caller that asserts the other system is
+    asking for an answer this direction does not come from, and gets a 400
+    rather than a translation from the wrong checkpoint.
     """
-    system = options.system or settings.served_system
-    if system is not settings.served_system:
+    source_lang = options.source_lang or settings.source_lang
+    target_lang = options.target_lang or settings.target_lang
+    routed = settings.route_system(source_lang, target_lang)
+    system = options.system if options.system is not None else routed
+    if system is not routed:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
-            f"System {system!r} is not served here: this gateway fronts the "
-            f"{settings.served_system!s} system (TG_SERVED_SYSTEM).",
+            f"System {system!s} does not answer {source_lang}->{target_lang} "
+            f"here: this deployment serves that direction with the {routed!s} "
+            "system.",
         )
     return ResolvedOptions(
         system=system,
-        source_lang=options.source_lang or settings.source_lang,
-        target_lang=options.target_lang or settings.target_lang,
+        source_lang=source_lang,
+        target_lang=target_lang,
         max_new_tokens=options.max_new_tokens or settings.max_new_tokens,
         split_sentences=(
             settings.split_sentences
@@ -153,6 +160,8 @@ async def model_info(
     return ModelInfoResponse(
         base_model_id=settings.base_model_id,
         served_system=settings.served_system,
+        vllm_model=settings.vllm_model,
+        adapter_model=settings.vllm_adapter_model,
         adapter_path=settings.adapter_path,
         upstream=engine.upstream,
         use_training_rendering=settings.use_training_rendering(settings.served_system),
