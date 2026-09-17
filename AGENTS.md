@@ -26,6 +26,9 @@
     the source language (fa→en, fa→ru, ru→en, zh→en all echo the input);
     Persian output works from any source (ru→fa, zh→fa). "Always translates
     to Persian" from Persian input is this model limit, not an API bug.
+    Root cause, mechanism, and fix options (merge-scale scan, mirror-data
+    retrain + replay, hybrid serving, release gate):
+    `docs/2026-09-17_finetune_direction_forgetting_analysis.md`.
 - The gateway (`api/`) is a **light** service — it holds only the tokenizer
   and renders prompts, no weights — so it can run on this machine against the
   forwarded vLLM (see `api/.env.example`; set the two `TG_VLLM_*` values above
