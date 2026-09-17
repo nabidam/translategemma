@@ -962,19 +962,34 @@ def _user_valve(user, name: str) -> str:
     return str(getattr(user_valves, name, "") or "")
 
 
+def _pair_supported(src: str, tgt: str) -> bool:
+    """Supported pairs of the deployed SFT-merged checkpoint (verified
+    2026-09-17 against the live /merged): from an English source the model
+    follows the target instruction; from any other source it produces
+    Persian only — a non-Persian target makes it echo the source language.
+    So: en -> any active target, <non-en> -> fa only."""
+    return src == "en" or tgt == "fa"
+
+
 def resolve_direction(text, src_hint, tgt_hint, user, system_src, system_tgt, active) -> dict:
     """Decide the final (source, target) pair.
 
     Precedence: per-message specification (command / inline directive /
     explicit argument) > personal valves > automatic direction (source
-    auto-detected from the text, target by the flip rule: English input
-    goes to Persian, Persian input goes to English) > system valves > a
-    guide status that asks the user.
+    auto-detected from the text, target defaults to Persian) > system
+    valves > a guide status that asks the user.
+
+    Model capability: the deployed SFT-merged checkpoint only follows the
+    target instruction from an English source; from any other source it
+    produces Persian only. Pairs outside {en -> any, <non-en> -> fa}
+    return "unsupported_pair" rather than a silently wrong (echoed)
+    translation.
 
     Returns {"src", "tgt", "status", "detail"}; "status" is "ok" only when
-    both codes are final. Other statuses: "ambiguous_target" (source is
-    Russian/Chinese and no target was named), "unknown_source" (the script
-    of the text is not one of the active languages), "same_language",
+    both codes are final. Other statuses: "unsupported_pair" (detail =
+    "src,tgt"), "same_language", "unknown_source" (the script of the text
+    is not one of the active languages), "ambiguous_target" (an active
+    source with neither a supported nor a configured target),
     "inactive_lang" (detail = the requested code).
     """
     u_src = _normalize_lang(_user_valve(user, "source_lang"))
@@ -1003,21 +1018,26 @@ def resolve_direction(text, src_hint, tgt_hint, user, system_src, system_tgt, ac
     if not src:
         src = system_src or detect_language(text, active)
 
-    if not tgt:
-        if src in ("en", "fa"):
-            tgt = "fa" if src == "en" else "en"
-        elif src in active:
-            if system_tgt:
-                tgt = system_tgt
-            else:
-                return {"src": src, "tgt": None, "status": "ambiguous_target", "detail": src}
-        else:
-            return {"src": None, "tgt": tgt, "status": "unknown_source", "detail": None}
-
     if src == "unknown" or src not in active:
         return {"src": src, "tgt": tgt, "status": "unknown_source", "detail": None}
+
+    if not tgt:
+        # Default target is Persian for every source: it is the product
+        # default for English input and the ONLY target the model can
+        # produce from a non-English source (see _pair_supported). A
+        # Persian source with no named target lands in the same-language
+        # guard below — there is genuinely nothing to translate.
+        if "fa" in active:
+            tgt = "fa"
+        elif system_tgt:
+            tgt = system_tgt
+        else:
+            return {"src": src, "tgt": None, "status": "ambiguous_target", "detail": src}
+
     if src == tgt:
         return {"src": src, "tgt": tgt, "status": "same_language", "detail": src}
+    if not _pair_supported(src, tgt):
+        return {"src": src, "tgt": tgt, "status": "unsupported_pair", "detail": f"{src},{tgt}"}
     return {"src": src, "tgt": tgt, "status": "ok", "detail": None}
 
 
@@ -1058,9 +1078,30 @@ def guide_text(status, detail, lang, active) -> str:
                 f"زبان‌های فعال: {_active_names(active, 'fa')}"
             )
         if status == "same_language":
+            if detail == "fa":
+                return (
+                    "متن از پیش فارسی است و این مدل فقط فارسی تولید می‌کند — "
+                    "چیزی برای ترجمه نیست. برای ترجمه به فارسی، متن انگلیسی، "
+                    "روسی یا چینی بفرستید."
+                )
             return (
-                f"متن از پیش {_lang_name(detail, 'fa')} است — مبدأ و مقصد یکسان می‌شود. "
-                "یک مقصد دیگر انتخاب کنید (مثلاً «به انگلیسی» یا «به روسی»)."
+                f"متن از پیش {_lang_name(detail, 'fa')} است. این مدل آن را فقط "
+                "به فارسی ترجمه می‌کند — «به فارسی» را امتحان کنید."
+            )
+        if status == "unsupported_pair":
+            src, _, tgt = detail.partition(",")
+            if src == "fa":
+                return (
+                    "متن از پیش فارسی است و این مدل فقط فارسی تولید می‌کند — "
+                    f"نمی‌تواند فارسی را به {_lang_name(tgt, 'fa')} ترجمه کند. "
+                    "برای ترجمه به فارسی، متن انگلیسی، روسی یا چینی بفرستید."
+                )
+            return (
+                f"این مدل {_lang_name(src, 'fa')} را فقط به فارسی ترجمه می‌کند — "
+                f"از متن {_lang_name(src, 'fa')} نمی‌تواند «{_lang_name(tgt, 'fa')}» بدهد "
+                "(مقصد‌های دیگر متن مبدأ را دوباره تکرار می‌کند). به‌جای آن "
+                "«به فارسی» بنویسید، یا متن را به انگلیسی بفرستید — انگلیسی به "
+                "هر زبان فعال ترجمه می‌شود."
             )
         if status == "inactive_lang":
             return (
@@ -1094,10 +1135,31 @@ def guide_text(status, detail, lang, active) -> str:
             f"Active languages: {_active_names(active, 'en')}"
         )
     if status == "same_language":
+        if detail == "fa":
+            return (
+                "The text is already in Persian, and this model produces "
+                "Persian only — there is nothing to translate. Send English, "
+                "Russian, or Chinese text to get a Persian translation."
+            )
         return (
-            f"The text is already in {_lang_name(detail, 'en')} — source and target "
-            'would be the same. Choose a different target (e.g. "to Persian" or '
-            '"to Russian").'
+            f"The text is already in {_lang_name(detail, 'en')}. This model "
+            'translates it into Persian only — try "to Persian".'
+        )
+    if status == "unsupported_pair":
+        src, _, tgt = detail.partition(",")
+        if src == "fa":
+            return (
+                "This text is in Persian, and this model produces Persian only "
+                f"— it cannot translate Persian into {_lang_name(tgt, 'en')}. "
+                "Send English, Russian, or Chinese text to get a Persian "
+                "translation."
+            )
+        return (
+            f"This model translates {_lang_name(src, 'en')} into Persian only — "
+            f"it cannot produce {_lang_name(tgt, 'en')} from a {src} source "
+            "(any other target makes it repeat the source text). Use "
+            '"to Persian" instead, or provide the text in English — English '
+            "translates into any active language."
         )
     if status == "inactive_lang":
         return (

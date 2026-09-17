@@ -427,14 +427,24 @@ class TestInlineAndCommands:
         _run(module, text=dumped, __messages__=[], __files__=[])
         assert calls[0]["text"] == "DUMPED DOC BODY"
 
-    def test_translate_command_with_pair(self, monkeypatch):
+    def test_translate_command_with_supported_pair(self, monkeypatch):
         module = _load_tool(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
-        _run(module, text="/translate ru en Привет друг", __messages__=[], __files__=[])
+        _run(module, text="/translate ru fa Привет друг", __messages__=[], __files__=[])
         assert calls[0]["source_lang"] == "ru"
-        assert calls[0]["target_lang"] == "en"
+        assert calls[0]["target_lang"] == "fa"
         assert calls[0]["text"] == "Привет друг"
+
+    def test_translate_command_unsupported_pair_guides(self, monkeypatch):
+        # ru→en is outside the deployed model's matrix (it would echo the
+        # Russian): a guide, no gateway call.
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        out = _run(module, text="/translate ru en Привет друг", __messages__=[], __files__=[])
+        assert calls == []
+        assert "translates Russian into Persian only" in out
 
     def test_translate_command_inactive_language_guides(self, monkeypatch):
         # fr is not in the active set: no gateway call, a guide is returned
@@ -530,11 +540,14 @@ class TestLanguages:
 
     def test_legacy_pair_args_lose_to_user_valves(self, monkeypatch):
         # The exact legacy (en, fa) pair from a stale model call is read as
-        # "auto" — so a deliberate personal valve pin wins over it.
+        # "auto" — so a deliberate personal valve pin wins over it. The
+        # pinned ru→zh is outside the model's matrix, so the outcome is the
+        # unsupported-pair guide (not a silent echo, and not the stale
+        # en→fa).
         module = _load_tool(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
-        _run(
+        out = _run(
             module,
             text="Some text here to translate ok",
             source_lang="en",
@@ -543,10 +556,12 @@ class TestLanguages:
             __files__=[],
             __user__={"valves": {"source_lang": "ru", "target_lang": "zh"}},
         )
-        assert calls[0]["source_lang"] == "ru"
-        assert calls[0]["target_lang"] == "zh"
+        assert calls == []
+        assert "translates Russian into Persian only" in out
 
-    def test_russian_text_without_target_returns_guide(self, monkeypatch):
+    def test_russian_text_without_target_translates_to_persian(self, monkeypatch):
+        # fa is the only target the model produces from Russian: it just
+        # translates ru→fa, no guide.
         module = _load_tool(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
@@ -556,9 +571,9 @@ class TestLanguages:
             __messages__=[],
             __files__=[],
         )
-        assert calls == []
-        assert "Russian" in out
-        assert "to English" in out
+        assert out == "TRANSLATION_OUTPUT"
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "fa"
 
     def test_directive_in_user_message_applies(self, monkeypatch):
         # The user asked for Persian in the message; the model passed the
@@ -588,13 +603,31 @@ class TestLanguages:
         messages = [
             {"role": "user", "content": ru_doc},
             {"role": "assistant", "content": "guide..."},
+            {"role": "user", "content": "to Persian"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "function": {"name": "translate", "arguments": "{}"}}]},
+        ]
+        _run(module, text="to Persian", __messages__=messages, __files__=[])
+        assert calls[0]["text"] == ru_doc
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "fa"
+
+    def test_pure_directive_unsupported_target_gets_guide(self, monkeypatch):
+        # Same stateless follow-up, but "to English" on a Russian doc is a
+        # pair the deployed model cannot do (it would echo Russian): the
+        # tool relays the unsupported-pair guide instead.
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        ru_doc = "Это довольно длинное русское предложение для надёжного определения языка."
+        messages = [
+            {"role": "user", "content": ru_doc},
+            {"role": "assistant", "content": "guide..."},
             {"role": "user", "content": "to English"},
             {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "function": {"name": "translate", "arguments": "{}"}}]},
         ]
-        _run(module, text="to English", __messages__=messages, __files__=[])
-        assert calls[0]["text"] == ru_doc
-        assert calls[0]["source_lang"] == "ru"
-        assert calls[0]["target_lang"] == "en"
+        out = _run(module, text="to English", __messages__=messages, __files__=[])
+        assert calls == []
+        assert "translates Russian into Persian only" in out
 
     def test_same_language_returns_guide(self, monkeypatch):
         module = _load_tool(monkeypatch)
@@ -628,7 +661,7 @@ class TestLanguages:
             {"role": "user", "content": fa_doc},
             {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "function": {"name": "translate", "arguments": "{}"}}]},
         ]
-        _run(
+        out = _run(
             module,
             text="",
             source_lang="en",
@@ -636,12 +669,16 @@ class TestLanguages:
             __messages__=messages,
             __files__=[],
         )
-        assert calls[0]["source_lang"] == "fa"
-        assert calls[0]["target_lang"] == "en"
+        assert calls == []
+        # The guide is localized to the user message's language (Persian).
+        assert "از پیش فارسی" in out
 
     def test_user_directive_beats_stale_model_args(self, monkeypatch):
         # The user asked for English in their own words; the old-prompt
-        # model still passes target_lang="fa". The user's words win.
+        # model still passes the stale (en, fa) pair. The user's words win:
+        # ru→en is not a supported pair, so the outcome is the
+        # unsupported-pair guide — had the stale args won, the Russian
+        # doc would have been sent as an English source (a gateway call).
         module = _load_tool(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
@@ -652,7 +689,7 @@ class TestLanguages:
             {"role": "user", "content": "to English"},
             {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "function": {"name": "translate", "arguments": "{}"}}]},
         ]
-        _run(
+        out = _run(
             module,
             text="to English",
             source_lang="en",
@@ -660,19 +697,19 @@ class TestLanguages:
             __messages__=messages,
             __files__=[],
         )
-        assert calls[0]["text"] == ru_doc
-        assert calls[0]["source_lang"] == "ru"
-        assert calls[0]["target_lang"] == "en"
+        assert calls == []
+        assert "translates Russian into Persian only" in out
 
     def test_legacy_user_valve_pair_reads_as_auto(self, monkeypatch):
-        # Personal valves saved pre-2.6 kept the old default pair; with a
-        # directive present the user's words still win, without one the pair
-        # must read as auto (Persian input flips to English).
+        # Personal valves saved pre-2.6 kept the old default pair; read
+        # literally they would pin Persian input to an English source. The
+        # pair must read as auto — Persian input then gets the
+        # same-language guide (the model produces Persian only).
         module = _load_tool(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
         fa_doc = "زبان فارسی یکی از زیباترین زبان‌های جهان است و دارای آواهای منحصربه‌فردی می‌باشد."
-        _run(
+        out = _run(
             module,
             text="",
             __messages__=[
@@ -682,8 +719,9 @@ class TestLanguages:
             __files__=[],
             __user__={"valves": {"source_lang": "en", "target_lang": "fa"}},
         )
-        assert calls[0]["source_lang"] == "fa"
-        assert calls[0]["target_lang"] == "en"
+        assert calls == []
+        # The guide is localized to the user message's language (Persian).
+        assert "از پیش فارسی" in out
 
 
 class TestSanitization:

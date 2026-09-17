@@ -1,8 +1,8 @@
 """
 title: TranslateGemma Translation Pipe (Deterministic)
 author: TranslateGemma Team
-description: Select this pipe as the model and every message becomes a translation request. Files, pasted text, and references like "translate this" are resolved deterministically, the document never touches a chat LLM (no context overflow, no chatty replies, nothing re-emitted), the full structured translation is streamed back as the reply, and it is attached as a downloadable file. Languages: the source is auto-detected (English→Persian, Persian→English by default); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian") and the pipe guides them — in their language — whenever the direction is missing or ambiguous.
-version: 1.1.1
+description: Select this pipe as the model and every message becomes a translation request. Files, pasted text, and references like "translate this" are resolved deterministically, the document never touches a chat LLM (no context overflow, no chatty replies, nothing re-emitted), the full structured translation is streamed back as the reply, and it is attached as a downloadable file. Languages: the source is auto-detected and the target defaults to Persian (the deployed model translates non-English sources into Persian only; English input can target any active language); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian") and the pipe guides them — in their language — whenever the direction is missing, ambiguous, or not supported by the model.
+version: 1.2.0
 license: MIT
 requirements: requests, pydantic
 """
@@ -70,10 +70,12 @@ class Pipe:
         DEFAULT_TARGET_LANG: str = Field(
             default="",
             description=(
-                "Fallback target when the user names none and the auto "
-                "direction (English input→Persian, Persian input→English) does "
-                "not apply — e.g. Russian or Chinese input (blank = ask the "
-                "user with a guide)"
+                "Fallback target when the user names none and Persian is not "
+                "in ACTIVE_LANGUAGES (blank = ask the user with a guide). "
+                "The deployed model translates non-English sources into "
+                "Persian only, so a non-Persian value here yields an "
+                "unsupported-pair guide for ru/zh input rather than a silent "
+                "echo"
             ),
         )
         MAX_NEW_TOKENS: int = Field(
@@ -100,7 +102,10 @@ class Pipe:
         )
         target_lang: str = Field(
             default="",
-            description="Personal target language code (blank = auto: English input→Persian, Persian input→English)",
+            description=(
+                "Personal target language code (blank = auto: every input→Persian; "
+                "only English input may target the other active languages)"
+            ),
         )
 
     def __init__(self):
@@ -139,9 +144,11 @@ class Pipe:
         resolved = sanitize_document(info["text"])
 
         # Direction: command > inline directive > user valves > auto
-        # (source detected; target flipped en→fa / fa→en) > system fallback
-        # > a localized guide when the user must decide. Resolved on
-        # `resolved or ""` so a bare language message ("to German") gets the
+        # (source detected; target defaults to Persian — the deployed model
+        # only translates non-English sources into Persian) > system
+        # fallback > a localized guide when the user must decide or the
+        # pair is not supported by the model. Resolved on `resolved or ""`
+        # so a bare language message ("to German") gets the
         # inactive-language guide even when there is no text yet.
         direction = resolve_direction(
             resolved or "",

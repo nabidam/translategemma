@@ -1,0 +1,74 @@
+# TranslateGemma — working notes for agents
+
+## Machine roles
+
+- **This machine is development-only.** No GPU, no vLLM, no heavy ML
+  dependencies (do not install torch/vllm here). Python work uses the test
+  venv at `/tmp/opencode/tgvenv`.
+- **The serving stack (vLLM + gateway) runs on a separate GPU host**
+  (the API/gateway may run on yet another machine). The vLLM server is
+  reachable from this machine through an **SSH port forward on
+  `localhost:50003`** and serves a single model named **`translategemma`**:
+  - `TG_VLLM_BASE_URL=http://localhost:50003/v1`
+  - `TG_VLLM_MODEL=translategemma`
+  - vLLM container on the GPU host: `translategemma` (`vllm serve /merged
+    --served-model-name translategemma --trust-remote-code ...`); model root
+    inside it: `/merged` (the SFT-merged checkpoint). Probe with
+    `curl localhost:50003/v1/models`.
+  - The chat template lives in a **standalone `/merged/chat_template.jinja`**
+    file — `tokenizer_config.json` carries no `chat_template` key. Any local
+    tokenizer copy for the gateway must include that jinja file, or
+    `apply_chat_template` fails.
+  - **Model capability limit (verified 2026-09-17 against the live
+    `/merged`)**: the SFT-merged checkpoint follows the template's language
+    instruction only when the source is English (en→fa, en→ru, ... work).
+    With a non-English source it ignores `target_lang_code` and reproduces
+    the source language (fa→en, fa→ru, ru→en, zh→en all echo the input);
+    Persian output works from any source (ru→fa, zh→fa). "Always translates
+    to Persian" from Persian input is this model limit, not an API bug.
+- The gateway (`api/`) is a **light** service — it holds only the tokenizer
+  and renders prompts, no weights — so it can run on this machine against the
+  forwarded vLLM (see `api/.env.example`; set the two `TG_VLLM_*` values above
+  and point `TG_TOKENIZER_PATH`/`TG_BASE_MODEL_ID` at a local copy of the
+  checkpoint's tokenizer files, e.g. copied from the GPU host's model dir).
+- The checkpoint files (weights, tokenizer) live on the GPU host (mounted as
+  `/merged` in the vLLM container, `MODELS_DIR` for the gateway). To render
+  prompts locally you only need the tokenizer files: `tokenizer.json`,
+  `tokenizer_config.json`, **`chat_template.jinja` (standalone — the
+  template is NOT in tokenizer_config.json)**,
+  `special_tokens_map.json`, `preprocessor_config.json`,
+  `generation_config.json`. A local copy without the jinja file cannot
+  render prompts.
+
+## Tests
+
+```
+/tmp/opencode/tgvenv/bin/python -m pytest tests/ -q \
+  --ignore=tests/test_translation_benchmark.py \
+  --ignore=tests/test_lora_configuration.py
+```
+
+(`test_translation_benchmark.py` needs pandas/torch;
+`test_lora_configuration.py::test_every_lora_constructor_uses_configured_exclusions`
+fails on a clean tree — pre-existing.)
+
+## OpenWebUI integration (scripts/)
+
+- `scripts/translation_core.py` is the canonical shared core;
+  `scripts/openwebui_tool.front` / `scripts/openwebui_pipe.front` are the front
+  ends. `scripts/build_deployables.py` generates `scripts/openwebui_tool.py` /
+  `scripts/openwebui_pipe.py` **and** re-splices the two code blocks in
+  `docs/OPENWEBUI_INTEGRATION.md`. `tests/test_deployables.py` pins all three
+  identities. Edit the core or a `.front`, run the builder, never hand-edit
+  the generated `.py` files or the doc code blocks.
+- The doc's §1 ASCII box is fixed width (75 chars) — preserve line length when
+  editing it.
+- The vLLM OpenAI endpoint (`/v1/chat/completions`) **cannot** carry the
+  TranslateGemma `source_lang_code`/`target_lang_code` content-part fields
+  (its OpenAI layer strips unknown part keys and the template's schema
+  assertion then 400s). Translation prompts must go through
+  `/v1/completions` with locally rendered token ids — exactly what the gateway
+  does. For quick probes of the live model, render the user message with the
+  checkpoint's own `chat_template.jinja` (it turns the codes into an English
+  instruction: "You are a professional X (x) to Y (y) translator...") and
+  tokenize the rendering with the server's `/tokenize` endpoint.

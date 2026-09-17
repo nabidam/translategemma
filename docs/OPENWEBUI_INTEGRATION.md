@@ -4,7 +4,7 @@ This guide details how to integrate the fine-tuned and merged **TranslateGemma-2
 1. **Official multimodal template compliance** and stop-token preservation (`[1, 106]`).
 2. **Context resolution** (e.g., *"translate this"*, *"translate the above message"*).
 3. **Document & file translation** (handling full file uploads with structure-preserving chunked batching).
-4. **Smart language direction**: the source is auto-detected from the text, English input defaults to Persian and Persian input to English, the user can name the target or the full pair in English or Persian ("to English", "به فارسی", "English to Russian", `/translate en fa …`), and anything missing or ambiguous is answered with a **guide in the user's language** instead of a guess.
+4. **Smart language direction**: the source is auto-detected from the text and the target defaults to Persian — the deployed model translates non-English sources into Persian only, and English into any active language; a pair outside that matrix (or Persian input, which has nothing to translate) is answered with a **guide in the user's language** instead of a silently echoed source. The user can name the target or the full pair in English or Persian ("to English", "به فارسی", "English to Russian", `/translate en fa …`).
 
 > **Verified against the OpenWebUI v0.11.3 source.** The tool in section 2 is
 > version 2.6.1 and is the canonical copy kept in `scripts/openwebui_tool.py`
@@ -45,7 +45,7 @@ Standard OpenWebUI chat endpoints pass only a flat string (`{"role": "user", "co
 │  User pastes text, uploads a doc, or says "to English" / "به فارسی"     │
 │                                                                         │
 │  ┌───────────────────────────────────────────────────────────────────┐  │
-│  │ OpenWebUI Tool: translategemma_tool (Workspace > Tools, v2.6.1)   │  │
+│  │ OpenWebUI Tool: translategemma_tool (Workspace > Tools, v2.7.0)   │  │
 │  │ - Self-resolves the text: RAG <context> block of the current      │  │
 │  │   message, __files__ full content (in-process, no 10k cap),       │  │
 │  │   <attached_files> ids, or conversation history — the base model  │  │
@@ -55,8 +55,8 @@ Standard OpenWebUI chat endpoints pass only a flat string (`{"role": "user", "co
 │  │ - Strips non-translatable OCR artifacts (base64 images, HTML)     │  │
 │  │ - Every result attaches to the chat as a file (downloadable)      │  │
 │  │ - Structure-preserving split: split_sentences=True (>250 chars)   │  │
-│  │ - Auto direction: source auto-detected; target flipped en→fa/fa→en│  │
-│  │ - Missing/ambiguous direction -> localized guide, no gateway call │  │
+│  │ - Auto direction: source auto-detected; target defaults to fa     │  │
+│  │ - Unsupported pair / Persian input -> localized guide, no call    │  │
 │  └─────────────────────────────────┬─────────────────────────────────┘  │
 └────────────────────────────────────┼────────────────────────────────────┘
                                      │ HTTP POST (Internal Docker Network)
@@ -89,7 +89,7 @@ IS the assistant reply, so nothing is ever relayed or re-emitted.*
 
 In OpenWebUI v0.11.3, custom extensibility uses **Tools** (`class Tools:`).
 
-This v2.6.1 tool implementation includes:
+This v2.7.0 tool implementation includes:
 - **Self-served content resolution**: The tool reads `__messages__` and `__files__` itself and finds the text to translate. The base model only says *"translate"* — it does **not** retype document content into the tool argument. This removes the two failure modes of v1:
   - *Long documents got shortened*: the model could not reproduce 10k+ chars verbatim in a tool argument (and the built-in `view_file` caps at 10,000 chars by default). The tool now sends the complete text to the gateway.
   - *Mixed-up sources*: with two or more sources in one chat, v1's "last non-empty message" fallback could grab the previous translation or an old source. v2 resolves in a deterministic order (below) and never selects a prior `translate` result as a source.
@@ -97,8 +97,8 @@ This v2.6.1 tool implementation includes:
 - **OCR artifact stripping (v2.2)**: before the gateway call, the resolved text is cleaned of non-translatable payloads — base64 image data-URIs, markdown images (alt text kept), HTML comments and tags (inner text kept). OCR-generated markdown embeds image data inline; "translating" it produced garbage and inflated the token count until the relay back through the base model overflowed its context window. A document that is images/binary only now returns an explicit "no translatable text" error.
 - **A downloadable file for every translation (v2.2 attachment, storage in v2.3, always-on in v2.4)**: every successful translation is attached to the chat as a file via OpenWebUI's own `chat:message:files` mechanism (persisted to the message via `Chats.add_message_files_by_id_and_message_id`) and stored as a **real OpenWebUI file** (`Storage.upload_file` + `Files.insert_new_file`, no RAG processing), so the chat chip previews the markdown and its name is a working link to `/files/{id}/content` — i.e. the file can actually be **downloaded**; the file also appears in Workspace → Files. For translations longer than the `RELAY_MAX_CHARS` valve (default 8000 chars) the file is the *only* delivery path: the base model receives a one-line acknowledgement instruction instead of the document-sized text (it never reads or re-emits it). For shorter results the file is attached **alongside** the normal reply, which the model still relays verbatim (`ALWAYS_ATTACH_FILE` valve, default on, restores the attach-only-when-large behaviour when off). Without storage access the attachment degrades to a content-only (preview-only) entry.
 - **Structure-preserving chunking**: For inputs exceeding 250 characters or containing newlines, it automatically sets `split_sentences: True`. The gateway splits the document into **blocks** (paragraphs, headings, list/table lines) and keeps the original separators as data: a block that fits the token budget translates as a whole unit (also the best unit for MT quality), an over-budget block descends to lines (structural blocks) or `pysbd` sentences with their original gaps (prose), and a unit still over budget is hard-sliced at token boundaries. Code fences (```/~~~) and `$$` math blocks pass through **verbatim** — they never reach the model. Rejoining is exact (`translated unit + original separator`), so the output keeps the input's markdown structure instead of collapsing to one line.
-- **Smart language direction (v2.6.1)**: the source language is **auto-detected from the text by Unicode script** (Latin→`en`, Arabic→`fa`, Cyrillic→`ru`, CJK→`zh` — a character census where the dominant script wins, so a Persian document full of English technical terms is still Persian). Target resolution, in order: explicit argument > `/translate` command > **direction words in the user's message** (English or Persian: "to English", "into Persian", "به فارسی", "from English", "از فارسی", "English to Russian", "از انگلیسی به فارسی", `en->fa`) > the user's personal valves > the **flip rule** (English input→Persian, Persian input→English) > the `DEFAULT_TARGET_LANG` valve > a **guide**. Guides are localized (Persian message → Persian guide) and are returned instead of guessing: Russian/Chinese input with no named target, undetectable source, source==target, or a language outside the `ACTIVE_LANGUAGES` valve (default `en,fa,ru,zh`) each get a short guide with the exact phrasings that work — including the bare follow-up: after a guide, the user answers with just "to English" / "به انگلیسی" and the tool re-resolves the same text from the file/history (a stateless two-step, no re-paste). A document body containing "to English" is never hijacked: only short instruction lines (or the whole message when it is short) are parsed for direction. Valve values saved before the auto-direction upgrade keep the old default pair (`en`, `fa`) — that exact pair, in the personal or the system valves, is read as "auto" so it can no longer pin every message to English→Persian; a valve saved with a language *name* ("Persian") is mapped to its code. If a direction still looks forced, open the chat's valve button and clear the personal source/target fields (blank = auto).
-- **User & Global Valves**: `ACTIVE_LANGUAGES` (comma-separated active set), `DEFAULT_SOURCE_LANG` (blank = auto-detect; set to force), `DEFAULT_TARGET_LANG` (blank = flip rule + guides; set to a silent fallback for ru/zh input), plus per-user `source_lang`/`target_lang`. The pre-2.6 saved default pair (`en`, `fa`) is read as "auto" so existing deployments upgrade without forcing an English source on Persian text.
+- **Smart language direction (v2.7.0)**: the source language is **auto-detected from the text by Unicode script** (Latin→`en`, Arabic→`fa`, Cyrillic→`ru`, CJK→`zh` — a character census where the dominant script wins, so a Persian document full of English technical terms is still Persian). Target resolution, in order: explicit argument > `/translate` command > **direction words in the user's message** (English or Persian: "to English", "into Persian", "به فارسی", "from English", "از فارسی", "English to Russian", "از انگلیسی به فارسی", `en->fa`) > the user's personal valves > **Persian** (the supported default for every source) > the `DEFAULT_TARGET_LANG` valve (only consulted when Persian is not active) > a **guide**. The deployed SFT-merged model obeys the target instruction **only from an English source**; from any other source it produces Persian only (any other target makes it echo the source language — verified 2026-09-17 against the live checkpoint). So the supported matrix is **en → any active language, ru/zh → fa only, fa → nothing to translate**, and a pair outside it (e.g. Persian→English, Russian→Chinese) gets an **unsupported-pair guide** instead of a silently wrong translation. All guides are localized (Persian message → Persian guide) and returned instead of guessing: Persian input (nothing to translate), an unsupported pair, undetectable source, source==target, or a language outside the `ACTIVE_LANGUAGES` valve (default `en,fa,ru,zh`) each get a short guide with the exact phrasings that work — including the bare follow-up: after a guide, the user answers with just "to Persian" / "به فارسی" and the tool re-resolves the same text from the file/history (a stateless two-step, no re-paste). A document body containing "to English" is never hijacked: only short instruction lines (or the whole message when it is short) are parsed for direction. Valve values saved before the auto-direction upgrade keep the old default pair (`en`, `fa`) — that exact pair, in the personal or the system valves, is read as "auto" so it can no longer pin every message to English→Persian; a valve saved with a language *name* ("Persian") is mapped to its code. If a direction still looks forced, open the chat's valve button and clear the personal source/target fields (blank = auto).
+- **User & Global Valves**: `ACTIVE_LANGUAGES` (comma-separated active set), `DEFAULT_SOURCE_LANG` (blank = auto-detect; set to force), `DEFAULT_TARGET_LANG` (blank = Persian default; only consulted when Persian is not active — a non-Persian default for a non-English source yields an unsupported-pair guide, never a silent echo), plus per-user `source_lang`/`target_lang`. The pre-2.6 saved default pair (`en`, `fa`) is read as "auto" so existing deployments upgrade without forcing an English source on Persian text.
 - **Shared deterministic core (v2.5.0)**: resolution, sanitization, direction, the gateway call, and file delivery live in one canonical core (`scripts/translation_core.py`) shared with the section-2b pipe. Both deployables are **generated** by `scripts/build_deployables.py` (which also re-splices these doc blocks to stay byte-identical) — edit the core or a `*.front` file, never the generated `.py`.
 
 **Resolution order** (first match wins):
@@ -116,8 +116,8 @@ Navigate in OpenWebUI to **Workspace → Tools → Add Tool (`+`)**, name it `tr
 """
 title: TranslateGemma Translation Tool (Context & File Aware)
 author: TranslateGemma Team
-description: High-accuracy translation using finetuned TranslateGemma 27B. Self-resolves the text to translate from uploaded documents, conversation context, and inline text — no manual copy/paste by the model. Never falls back to the system prompt. Strips non-translatable artifacts (base64 image blobs, HTML) before translating. Every successful translation is attached to the chat as a downloadable file (stored in OpenWebUI file storage); large translations are delivered as that file alone, with a short acknowledgement instead of making the base model re-emit them. Languages: the source is auto-detected (English→Persian, Persian→English by default); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian"); when the direction is missing or ambiguous the tool returns a guide for the user to relay verbatim.
-version: 2.6.1
+description: High-accuracy translation using finetuned TranslateGemma 27B. Self-resolves the text to translate from uploaded documents, conversation context, and inline text — no manual copy/paste by the model. Never falls back to the system prompt. Strips non-translatable artifacts (base64 image blobs, HTML) before translating. Every successful translation is attached to the chat as a downloadable file (stored in OpenWebUI file storage); large translations are delivered as that file alone, with a short acknowledgement instead of making the base model re-emit them. Languages: the source is auto-detected and the target defaults to Persian (the deployed model translates non-English sources into Persian only; English input can target any active language); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian"); when the direction is missing, ambiguous, or not supported by the model the tool returns a guide for the user to relay verbatim.
+version: 2.7.0
 license: MIT
 requirements: requests, pydantic
 """
@@ -1085,19 +1085,34 @@ def _user_valve(user, name: str) -> str:
     return str(getattr(user_valves, name, "") or "")
 
 
+def _pair_supported(src: str, tgt: str) -> bool:
+    """Supported pairs of the deployed SFT-merged checkpoint (verified
+    2026-09-17 against the live /merged): from an English source the model
+    follows the target instruction; from any other source it produces
+    Persian only — a non-Persian target makes it echo the source language.
+    So: en -> any active target, <non-en> -> fa only."""
+    return src == "en" or tgt == "fa"
+
+
 def resolve_direction(text, src_hint, tgt_hint, user, system_src, system_tgt, active) -> dict:
     """Decide the final (source, target) pair.
 
     Precedence: per-message specification (command / inline directive /
     explicit argument) > personal valves > automatic direction (source
-    auto-detected from the text, target by the flip rule: English input
-    goes to Persian, Persian input goes to English) > system valves > a
-    guide status that asks the user.
+    auto-detected from the text, target defaults to Persian) > system
+    valves > a guide status that asks the user.
+
+    Model capability: the deployed SFT-merged checkpoint only follows the
+    target instruction from an English source; from any other source it
+    produces Persian only. Pairs outside {en -> any, <non-en> -> fa}
+    return "unsupported_pair" rather than a silently wrong (echoed)
+    translation.
 
     Returns {"src", "tgt", "status", "detail"}; "status" is "ok" only when
-    both codes are final. Other statuses: "ambiguous_target" (source is
-    Russian/Chinese and no target was named), "unknown_source" (the script
-    of the text is not one of the active languages), "same_language",
+    both codes are final. Other statuses: "unsupported_pair" (detail =
+    "src,tgt"), "same_language", "unknown_source" (the script of the text
+    is not one of the active languages), "ambiguous_target" (an active
+    source with neither a supported nor a configured target),
     "inactive_lang" (detail = the requested code).
     """
     u_src = _normalize_lang(_user_valve(user, "source_lang"))
@@ -1126,21 +1141,26 @@ def resolve_direction(text, src_hint, tgt_hint, user, system_src, system_tgt, ac
     if not src:
         src = system_src or detect_language(text, active)
 
-    if not tgt:
-        if src in ("en", "fa"):
-            tgt = "fa" if src == "en" else "en"
-        elif src in active:
-            if system_tgt:
-                tgt = system_tgt
-            else:
-                return {"src": src, "tgt": None, "status": "ambiguous_target", "detail": src}
-        else:
-            return {"src": None, "tgt": tgt, "status": "unknown_source", "detail": None}
-
     if src == "unknown" or src not in active:
         return {"src": src, "tgt": tgt, "status": "unknown_source", "detail": None}
+
+    if not tgt:
+        # Default target is Persian for every source: it is the product
+        # default for English input and the ONLY target the model can
+        # produce from a non-English source (see _pair_supported). A
+        # Persian source with no named target lands in the same-language
+        # guard below — there is genuinely nothing to translate.
+        if "fa" in active:
+            tgt = "fa"
+        elif system_tgt:
+            tgt = system_tgt
+        else:
+            return {"src": src, "tgt": None, "status": "ambiguous_target", "detail": src}
+
     if src == tgt:
         return {"src": src, "tgt": tgt, "status": "same_language", "detail": src}
+    if not _pair_supported(src, tgt):
+        return {"src": src, "tgt": tgt, "status": "unsupported_pair", "detail": f"{src},{tgt}"}
     return {"src": src, "tgt": tgt, "status": "ok", "detail": None}
 
 
@@ -1181,9 +1201,30 @@ def guide_text(status, detail, lang, active) -> str:
                 f"زبان‌های فعال: {_active_names(active, 'fa')}"
             )
         if status == "same_language":
+            if detail == "fa":
+                return (
+                    "متن از پیش فارسی است و این مدل فقط فارسی تولید می‌کند — "
+                    "چیزی برای ترجمه نیست. برای ترجمه به فارسی، متن انگلیسی، "
+                    "روسی یا چینی بفرستید."
+                )
             return (
-                f"متن از پیش {_lang_name(detail, 'fa')} است — مبدأ و مقصد یکسان می‌شود. "
-                "یک مقصد دیگر انتخاب کنید (مثلاً «به انگلیسی» یا «به روسی»)."
+                f"متن از پیش {_lang_name(detail, 'fa')} است. این مدل آن را فقط "
+                "به فارسی ترجمه می‌کند — «به فارسی» را امتحان کنید."
+            )
+        if status == "unsupported_pair":
+            src, _, tgt = detail.partition(",")
+            if src == "fa":
+                return (
+                    "متن از پیش فارسی است و این مدل فقط فارسی تولید می‌کند — "
+                    f"نمی‌تواند فارسی را به {_lang_name(tgt, 'fa')} ترجمه کند. "
+                    "برای ترجمه به فارسی، متن انگلیسی، روسی یا چینی بفرستید."
+                )
+            return (
+                f"این مدل {_lang_name(src, 'fa')} را فقط به فارسی ترجمه می‌کند — "
+                f"از متن {_lang_name(src, 'fa')} نمی‌تواند «{_lang_name(tgt, 'fa')}» بدهد "
+                "(مقصد‌های دیگر متن مبدأ را دوباره تکرار می‌کند). به‌جای آن "
+                "«به فارسی» بنویسید، یا متن را به انگلیسی بفرستید — انگلیسی به "
+                "هر زبان فعال ترجمه می‌شود."
             )
         if status == "inactive_lang":
             return (
@@ -1217,10 +1258,31 @@ def guide_text(status, detail, lang, active) -> str:
             f"Active languages: {_active_names(active, 'en')}"
         )
     if status == "same_language":
+        if detail == "fa":
+            return (
+                "The text is already in Persian, and this model produces "
+                "Persian only — there is nothing to translate. Send English, "
+                "Russian, or Chinese text to get a Persian translation."
+            )
         return (
-            f"The text is already in {_lang_name(detail, 'en')} — source and target "
-            'would be the same. Choose a different target (e.g. "to Persian" or '
-            '"to Russian").'
+            f"The text is already in {_lang_name(detail, 'en')}. This model "
+            'translates it into Persian only — try "to Persian".'
+        )
+    if status == "unsupported_pair":
+        src, _, tgt = detail.partition(",")
+        if src == "fa":
+            return (
+                "This text is in Persian, and this model produces Persian only "
+                f"— it cannot translate Persian into {_lang_name(tgt, 'en')}. "
+                "Send English, Russian, or Chinese text to get a Persian "
+                "translation."
+            )
+        return (
+            f"This model translates {_lang_name(src, 'en')} into Persian only — "
+            f"it cannot produce {_lang_name(tgt, 'en')} from a {src} source "
+            "(any other target makes it repeat the source text). Use "
+            '"to Persian" instead, or provide the text in English — English '
+            "translates into any active language."
         )
     if status == "inactive_lang":
         return (
@@ -1486,10 +1548,12 @@ class Tools:
         DEFAULT_TARGET_LANG: str = Field(
             default="",
             description=(
-                "Fallback target when the user names none and the auto "
-                "direction (English input→Persian, Persian input→English) does "
-                "not apply — e.g. Russian or Chinese input (blank = ask the "
-                "user with a guide)"
+                "Fallback target when the user names none and Persian is not "
+                "in ACTIVE_LANGUAGES (blank = ask the user with a guide). "
+                "The deployed model translates non-English sources into "
+                "Persian only, so a non-Persian value here yields an "
+                "unsupported-pair guide for ru/zh input rather than a silent "
+                "echo"
             ),
         )
         MAX_NEW_TOKENS: int = Field(
@@ -1528,7 +1592,10 @@ class Tools:
         )
         target_lang: str = Field(
             default="",
-            description="Personal target language code (blank = auto: English input→Persian, Persian input→English)",
+            description=(
+                "Personal target language code (blank = auto: every input→Persian; "
+                "only English input may target the other active languages)"
+            ),
         )
 
     def __init__(self):
@@ -1550,9 +1617,9 @@ class Tools:
         __event_emitter__: Optional[Callable[[dict], Any]] = None,
     ) -> str:
         """
-        Translates text, documents, or conversation context using finetuned TranslateGemma 27B. ALWAYS translate the ENTIRE content — never a summary or partial excerpt, and never ask the user whether to translate all or part. A file/document attached with no instruction is a complete request to translate it in full (target auto: Persian for English input, English for Persian input).
+        Translates text, documents, or conversation context using finetuned TranslateGemma 27B. ALWAYS translate the ENTIRE content — never a summary or partial excerpt, and never ask the user whether to translate all or part. A file/document attached with no instruction is a complete request to translate it in full (target auto: Persian — the model's only output for non-English sources).
 
-        Languages are decided deterministically: a /translate command > direction words in the user's own message ("to English", "به فارسی", "English to Russian") > explicit source_lang/target_lang (fill these ONLY when the user names a language in words the tool cannot parse; otherwise leave them empty — stale defaults such as the old en→fa pair are ignored) > the user's personal valves > auto (source detected from the text, target flipped en→fa / fa→en). When the direction cannot be decided (e.g. Russian or Chinese input with no target) or the requested language is not active, the tool returns a GUIDE — a short bilingual-UX instruction for the user. Relay a guide VERBATIM, word for word, in its original language, and stop; never answer the guide yourself.
+        Languages are decided deterministically: a /translate command > direction words in the user's own message ("to English", "به فارسی", "English to Russian") > explicit source_lang/target_lang (fill these ONLY when the user names a language in words the tool cannot parse; otherwise leave them empty — stale defaults such as the old en→fa pair are ignored) > the user's personal valves > auto (source detected from the text, target defaults to Persian). The deployed model translates non-English sources into Persian only and English into any active language; a pair outside that matrix (e.g. Persian→English) returns an unsupported-pair GUIDE instead of a silently wrong translation. When the direction cannot be decided, or the language is not active, the tool likewise returns a GUIDE — a short user instruction. Relay a guide VERBATIM, word for word, in its original language, and stop; never answer the guide yourself.
 
         :param text: Text to translate. For uploaded files and references like 'this' or 'the above', leave it empty or pass 'this' — the tool locates the document/message itself. Pass inline/pasted text here verbatim. `/translate [src] [tgt] ...` and `/translate <code> ...` are also accepted.
         :param source_lang: Source language code or name (e.g. 'en', 'fa', 'russian').
@@ -1600,7 +1667,9 @@ class Tools:
         resolved = info["text"]
 
         # Direction: explicit args > /translate command > inline directive >
-        # user valves > auto (source detected; target flipped en→fa / fa→en)
+        # user valves > auto (source detected; target defaults to Persian —
+        # the deployed model only translates non-English sources into
+        # Persian; unsupported pairs get a guide, never a silent echo)
         # > system fallback > a localized guide. Resolved on `resolved or ""`
         # so a bare language message ("to German") gets the inactive-language
         # guide even when there is no text yet.
@@ -1776,15 +1845,17 @@ tool+model for chat):
 3. Save. The pipe shows up in the model list; select it for document
    translation chats.
 
-**Languages** (v1.1.1): the pipe decides the direction itself, exactly like
-the tool — source auto-detected, target flipped en→fa / fa→en, direction
-words in English or Persian ("to English", "به فارسی", "English to Russian",
-`/translate [src] [tgt] ...`, `/translate <code> ...`) honored, and a
-**localized guide** as the reply whenever the direction is missing or
-ambiguous (Russian/Chinese input with no target, undetectable source,
-source==target, inactive language). The guide is stateless: the user answers
-with just the target ("to English") and the pipe re-resolves the same text
-from the file or the conversation history — no re-paste, no re-upload.
+**Languages** (v1.2.0): the pipe decides the direction itself, exactly like
+the tool — source auto-detected, target defaults to Persian (the deployed
+model translates non-English sources into Persian only; English can target
+any active language), direction words in English or Persian ("to English",
+"به فارسی", "English to Russian", `/translate [src] [tgt] ...`,
+`/translate <code> ...`) honored, and a **localized guide** as the reply
+whenever the direction is missing, unsupported, or Persian input (nothing to
+translate: undetectable source, source==target, inactive language, or a pair
+outside the en→any / ru,zh→fa matrix). The guide is stateless: the user
+answers with just the target ("to Persian") and the pipe re-resolves the same
+text from the file or the conversation history — no re-paste, no re-upload.
 
 Valves: the tool's gateway/language/timeout valves (same defaults —
 `ACTIVE_LANGUAGES`, `DEFAULT_SOURCE_LANG`, `DEFAULT_TARGET_LANG`) plus
@@ -1798,8 +1869,8 @@ and paste (identical to `scripts/openwebui_pipe.py`):
 """
 title: TranslateGemma Translation Pipe (Deterministic)
 author: TranslateGemma Team
-description: Select this pipe as the model and every message becomes a translation request. Files, pasted text, and references like "translate this" are resolved deterministically, the document never touches a chat LLM (no context overflow, no chatty replies, nothing re-emitted), the full structured translation is streamed back as the reply, and it is attached as a downloadable file. Languages: the source is auto-detected (English→Persian, Persian→English by default); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian") and the pipe guides them — in their language — whenever the direction is missing or ambiguous.
-version: 1.1.1
+description: Select this pipe as the model and every message becomes a translation request. Files, pasted text, and references like "translate this" are resolved deterministically, the document never touches a chat LLM (no context overflow, no chatty replies, nothing re-emitted), the full structured translation is streamed back as the reply, and it is attached as a downloadable file. Languages: the source is auto-detected and the target defaults to Persian (the deployed model translates non-English sources into Persian only; English input can target any active language); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian") and the pipe guides them — in their language — whenever the direction is missing, ambiguous, or not supported by the model.
+version: 1.2.0
 license: MIT
 requirements: requests, pydantic
 """
@@ -2767,19 +2838,34 @@ def _user_valve(user, name: str) -> str:
     return str(getattr(user_valves, name, "") or "")
 
 
+def _pair_supported(src: str, tgt: str) -> bool:
+    """Supported pairs of the deployed SFT-merged checkpoint (verified
+    2026-09-17 against the live /merged): from an English source the model
+    follows the target instruction; from any other source it produces
+    Persian only — a non-Persian target makes it echo the source language.
+    So: en -> any active target, <non-en> -> fa only."""
+    return src == "en" or tgt == "fa"
+
+
 def resolve_direction(text, src_hint, tgt_hint, user, system_src, system_tgt, active) -> dict:
     """Decide the final (source, target) pair.
 
     Precedence: per-message specification (command / inline directive /
     explicit argument) > personal valves > automatic direction (source
-    auto-detected from the text, target by the flip rule: English input
-    goes to Persian, Persian input goes to English) > system valves > a
-    guide status that asks the user.
+    auto-detected from the text, target defaults to Persian) > system
+    valves > a guide status that asks the user.
+
+    Model capability: the deployed SFT-merged checkpoint only follows the
+    target instruction from an English source; from any other source it
+    produces Persian only. Pairs outside {en -> any, <non-en> -> fa}
+    return "unsupported_pair" rather than a silently wrong (echoed)
+    translation.
 
     Returns {"src", "tgt", "status", "detail"}; "status" is "ok" only when
-    both codes are final. Other statuses: "ambiguous_target" (source is
-    Russian/Chinese and no target was named), "unknown_source" (the script
-    of the text is not one of the active languages), "same_language",
+    both codes are final. Other statuses: "unsupported_pair" (detail =
+    "src,tgt"), "same_language", "unknown_source" (the script of the text
+    is not one of the active languages), "ambiguous_target" (an active
+    source with neither a supported nor a configured target),
     "inactive_lang" (detail = the requested code).
     """
     u_src = _normalize_lang(_user_valve(user, "source_lang"))
@@ -2808,21 +2894,26 @@ def resolve_direction(text, src_hint, tgt_hint, user, system_src, system_tgt, ac
     if not src:
         src = system_src or detect_language(text, active)
 
-    if not tgt:
-        if src in ("en", "fa"):
-            tgt = "fa" if src == "en" else "en"
-        elif src in active:
-            if system_tgt:
-                tgt = system_tgt
-            else:
-                return {"src": src, "tgt": None, "status": "ambiguous_target", "detail": src}
-        else:
-            return {"src": None, "tgt": tgt, "status": "unknown_source", "detail": None}
-
     if src == "unknown" or src not in active:
         return {"src": src, "tgt": tgt, "status": "unknown_source", "detail": None}
+
+    if not tgt:
+        # Default target is Persian for every source: it is the product
+        # default for English input and the ONLY target the model can
+        # produce from a non-English source (see _pair_supported). A
+        # Persian source with no named target lands in the same-language
+        # guard below — there is genuinely nothing to translate.
+        if "fa" in active:
+            tgt = "fa"
+        elif system_tgt:
+            tgt = system_tgt
+        else:
+            return {"src": src, "tgt": None, "status": "ambiguous_target", "detail": src}
+
     if src == tgt:
         return {"src": src, "tgt": tgt, "status": "same_language", "detail": src}
+    if not _pair_supported(src, tgt):
+        return {"src": src, "tgt": tgt, "status": "unsupported_pair", "detail": f"{src},{tgt}"}
     return {"src": src, "tgt": tgt, "status": "ok", "detail": None}
 
 
@@ -2863,9 +2954,30 @@ def guide_text(status, detail, lang, active) -> str:
                 f"زبان‌های فعال: {_active_names(active, 'fa')}"
             )
         if status == "same_language":
+            if detail == "fa":
+                return (
+                    "متن از پیش فارسی است و این مدل فقط فارسی تولید می‌کند — "
+                    "چیزی برای ترجمه نیست. برای ترجمه به فارسی، متن انگلیسی، "
+                    "روسی یا چینی بفرستید."
+                )
             return (
-                f"متن از پیش {_lang_name(detail, 'fa')} است — مبدأ و مقصد یکسان می‌شود. "
-                "یک مقصد دیگر انتخاب کنید (مثلاً «به انگلیسی» یا «به روسی»)."
+                f"متن از پیش {_lang_name(detail, 'fa')} است. این مدل آن را فقط "
+                "به فارسی ترجمه می‌کند — «به فارسی» را امتحان کنید."
+            )
+        if status == "unsupported_pair":
+            src, _, tgt = detail.partition(",")
+            if src == "fa":
+                return (
+                    "متن از پیش فارسی است و این مدل فقط فارسی تولید می‌کند — "
+                    f"نمی‌تواند فارسی را به {_lang_name(tgt, 'fa')} ترجمه کند. "
+                    "برای ترجمه به فارسی، متن انگلیسی، روسی یا چینی بفرستید."
+                )
+            return (
+                f"این مدل {_lang_name(src, 'fa')} را فقط به فارسی ترجمه می‌کند — "
+                f"از متن {_lang_name(src, 'fa')} نمی‌تواند «{_lang_name(tgt, 'fa')}» بدهد "
+                "(مقصد‌های دیگر متن مبدأ را دوباره تکرار می‌کند). به‌جای آن "
+                "«به فارسی» بنویسید، یا متن را به انگلیسی بفرستید — انگلیسی به "
+                "هر زبان فعال ترجمه می‌شود."
             )
         if status == "inactive_lang":
             return (
@@ -2899,10 +3011,31 @@ def guide_text(status, detail, lang, active) -> str:
             f"Active languages: {_active_names(active, 'en')}"
         )
     if status == "same_language":
+        if detail == "fa":
+            return (
+                "The text is already in Persian, and this model produces "
+                "Persian only — there is nothing to translate. Send English, "
+                "Russian, or Chinese text to get a Persian translation."
+            )
         return (
-            f"The text is already in {_lang_name(detail, 'en')} — source and target "
-            'would be the same. Choose a different target (e.g. "to Persian" or '
-            '"to Russian").'
+            f"The text is already in {_lang_name(detail, 'en')}. This model "
+            'translates it into Persian only — try "to Persian".'
+        )
+    if status == "unsupported_pair":
+        src, _, tgt = detail.partition(",")
+        if src == "fa":
+            return (
+                "This text is in Persian, and this model produces Persian only "
+                f"— it cannot translate Persian into {_lang_name(tgt, 'en')}. "
+                "Send English, Russian, or Chinese text to get a Persian "
+                "translation."
+            )
+        return (
+            f"This model translates {_lang_name(src, 'en')} into Persian only — "
+            f"it cannot produce {_lang_name(tgt, 'en')} from a {src} source "
+            "(any other target makes it repeat the source text). Use "
+            '"to Persian" instead, or provide the text in English — English '
+            "translates into any active language."
         )
     if status == "inactive_lang":
         return (
@@ -3191,10 +3324,12 @@ class Pipe:
         DEFAULT_TARGET_LANG: str = Field(
             default="",
             description=(
-                "Fallback target when the user names none and the auto "
-                "direction (English input→Persian, Persian input→English) does "
-                "not apply — e.g. Russian or Chinese input (blank = ask the "
-                "user with a guide)"
+                "Fallback target when the user names none and Persian is not "
+                "in ACTIVE_LANGUAGES (blank = ask the user with a guide). "
+                "The deployed model translates non-English sources into "
+                "Persian only, so a non-Persian value here yields an "
+                "unsupported-pair guide for ru/zh input rather than a silent "
+                "echo"
             ),
         )
         MAX_NEW_TOKENS: int = Field(
@@ -3221,7 +3356,10 @@ class Pipe:
         )
         target_lang: str = Field(
             default="",
-            description="Personal target language code (blank = auto: English input→Persian, Persian input→English)",
+            description=(
+                "Personal target language code (blank = auto: every input→Persian; "
+                "only English input may target the other active languages)"
+            ),
         )
 
     def __init__(self):
@@ -3260,9 +3398,11 @@ class Pipe:
         resolved = sanitize_document(info["text"])
 
         # Direction: command > inline directive > user valves > auto
-        # (source detected; target flipped en→fa / fa→en) > system fallback
-        # > a localized guide when the user must decide. Resolved on
-        # `resolved or ""` so a bare language message ("to German") gets the
+        # (source detected; target defaults to Persian — the deployed model
+        # only translates non-English sources into Persian) > system
+        # fallback > a localized guide when the user must decide or the
+        # pair is not supported by the model. Resolved on `resolved or ""`
+        # so a bare language message ("to German") gets the
         # inactive-language guide even when there is no text yet.
         direction = resolve_direction(
             resolved or "",
@@ -3404,12 +3544,15 @@ To make your model handle context and documents seamlessly without requiring use
           output.
        4. You NEVER translate anything yourself with your own weights.
 
-       DEFAULT ACTION — when in doubt, just translate:
-       - Languages are decided by the tool, not by you: it auto-detects the
-         source from the text, English input defaults to Persian and Persian
-         input to English, and it reads the target the user names in the
-         message ("to English", "به فارسی", "English to Russian",
-         "/translate en fa ...").
+        DEFAULT ACTION — when in doubt, just translate:
+        - Languages are decided by the tool, not by you: it auto-detects the
+          source from the text, the target defaults to Persian (the model
+          translates non-English sources into Persian only; English input can
+          target any active language), and it reads the target the user names
+          in the message ("to Persian", "به فارسی", "English to Russian",
+          "/translate en fa ..."). A pair the model cannot do (e.g.
+          Persian→English) comes back as a guide — relay it, do not attempt
+          the translation yourself.
        - A file or document that appears in the conversation (as an
          attachment or inside a <context> block) is ALWAYS the text to
          translate. If the user sends only a file and no other words, that is
@@ -3502,7 +3645,9 @@ OpenWebUI parses prompt variables using simple tokens `{{variable_name}}` withou
 
 ### Option C: Direct In-Chat Execution (Zero Modal)
 When chatting with `TranslateGemma Translator` (or the pipe):
-- Paste any text or upload a document — the direction is auto (English→Persian, Persian→English).
+- Paste any text or upload a document — the direction is auto: source
+  auto-detected, target defaults to Persian (the model translates non-English
+  sources into Persian only; English input can target any active language).
 - Name the target or pair, in English or Persian:
   - `The quick brown fox... to English`
   - `متن بالا را به روسی ترجمه کن`
@@ -3726,20 +3871,25 @@ volumes:
        translation (pipe replies carry no tool-call marker, so the core
        excludes assistant history by design).
 
- 8. **Verify Smart Language Direction (tool v2.6.1 / pipe v1.1.1)**:
-    - Paste **English** text and send *"translate this"* → the reply is in
-      **Persian** (en ➔ fa auto). Paste **Persian** text → the reply is in
-      **English** (fa ➔ en auto).
-    - Paste **Russian** text with no target named → the reply is a **guide**
-      (in English, since the source is not Persian) asking for a target and
-      listing the active languages. Reply with just *"to English"* (or
-      *«به انگلیسی»*) → the Russian document from history is translated to
-      English — no re-paste needed.
-    - Name an **inactive** language (e.g. *"to German"*) → a guide rejects it
-      and lists the active set (default `en,fa,ru,zh`); nothing is translated.
-    - Explicit choices always win: `source_lang`/`target_lang` tool arguments,
-      `/translate ru en <text>`, or an inline *"to Russian"* in the message
-      override the auto direction and any valves.
+  8. **Verify Smart Language Direction (tool v2.7.0 / pipe v1.2.0)**:
+     - Paste **English** text and send *"translate this"* → the reply is in
+       **Persian** (en ➔ fa auto). Paste **Russian** or **Chinese** text with
+       no target named → the reply is the **Persian** translation directly
+       (ru ➔ fa / zh ➔ fa — the model's only output for non-English sources).
+     - Paste **Persian** text → a **guide in Persian**: the text is already
+       Persian and the model produces Persian only — there is nothing to
+       translate. Same for a named unsupported pair: English text +
+       *"to English"* or Persian text + *"to English"* → a localized
+       unsupported-pair guide, **no gateway call**.
+     - Follow-up on a guide: after the guide for a Russian doc, reply with
+       just *"to Persian"* (or *«به فارسی»*) → the Russian document from
+       history is translated — no re-paste needed.
+     - Name an **inactive** language (e.g. *"to German"*) → a guide rejects it
+       and lists the active set (default `en,fa,ru,zh`); nothing is translated.
+     - Explicit choices always win: `source_lang`/`target_lang` tool arguments,
+       `/translate ru fa <text>`, or an inline *"to Persian"* in the message
+       override the auto direction and any valves (an unsupported explicit
+       pair still gets the guide — the model cannot do it).
 
  ---
 
@@ -3813,26 +3963,35 @@ the fix each relies on:
   *Workspace → Files*.
  - **Wrong language pair** → pass `source_lang`/`target_lang` explicitly, or
    set them in the tool's *User Valves*; `/translate src tgt text` also works.
- - **A guide reply appears instead of a translation** (v2.6.1) → expected, not
-   an error: the source is Russian/Chinese/unknown with no target named, the
-   request is same-language, or the named language is inactive. Just reply
-   with the target — *"to English"* / «به انگلیسی» — the source is re-resolved
-   from the chat history, so the text does not need to be re-pasted. If the
-   guide says a language is inactive, add it to the `ACTIVE_LANGUAGES` valve
-   (default `en,fa,ru,zh`), or pick an active target.
+ - **A guide reply appears instead of a translation** (v2.7.0 / v1.2.0) →
+   expected, not an error: the input is Persian (the model produces Persian
+   only — there is nothing to translate), the requested pair is outside the
+   supported matrix (en→any; ru/zh→fa only — e.g. Persian→English), the
+   source is undetectable, the request is same-language, or the named
+   language is inactive. For a supported target, just reply with it —
+   *"to Persian"* / «به فارسی» — the source is re-resolved from the chat
+   history, so the text does not need to be re-pasted. If the guide says a
+   language is inactive, add it to the `ACTIVE_LANGUAGES` valve (default
+   `en,fa,ru,zh`), or pick an active target.
  - **Auto direction feels wrong** (e.g. English text translated to Russian) →
    direction precedence is: explicit `source_lang`/`target_lang` args >
    `/translate` command or an inline "to X" line in the message > User/Global
-   Valves > default flip (en➔fa, fa➔en). A valve pair saved before v2.6
-   (`en, fa`) is treated as "auto". To pin a direction, set
+   Valves > the Persian default. A valve pair saved before v2.6 (`en, fa`)
+   is treated as "auto". To pin a direction, set
    `DEFAULT_SOURCE_LANG`/`DEFAULT_TARGET_LANG` or the per-user valves.
- - **Everything translates to Persian (fa), even Persian or Russian input**
-   (fixed in v2.6.1 / v1.1.1) → a pre-upgrade valve pair (`en`, `fa`) or an
-   old system prompt forcing `target_lang="fa"` was pinning every message.
-   The current code reads the legacy pair as "auto" and lets the user's own
-   words beat stale tool arguments — re-paste the current tool/pipe code
-   (sections 2 / 2b) and, if it persists, clear the personal source/target
-   fields in the chat's valve button.
+ - **Output in the source language / Persian no matter the requested
+   target** → model capability limit, not an API bug (verified against the
+   live SFT-merged checkpoint): the model obeys the target instruction only
+   from an **English** source; from Persian/Russian/Chinese input it
+   produces **Persian only**, and any other target makes it echo the source
+   text. Since v2.7.0 / v1.2.0 the front ends detect this matrix and reply
+   with an unsupported-pair guide instead of sending the pair to the model.
+   To actually translate Persian into another language you need a different
+   checkpoint (e.g. the stock `translategemma-27b-it`, which supports all 55
+   languages in both directions). A pre-v2.6 valve pair (`en`, `fa`) or an
+   old system prompt forcing `target_lang="fa"` caused a related symptom
+   (every pair silently pinned to en→fa) — fixed in v2.6.1; re-paste the
+   current tool/pipe code (sections 2 / 2b) if you are still on older code.
 - **Degenerate / looping output from the gateway** → stop tokens. Confirm the
   gateway's `/model-info` reports `stop_token_ids` containing the
   `<end_of_turn>` id (the merged checkpoint path in section 6 keeps `[1, 106]`).

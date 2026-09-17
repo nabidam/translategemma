@@ -319,33 +319,59 @@ class TestResolveDirection:
         r = core.resolve_direction("The quick brown fox jumps over the lazy dog.", None, None, {}, "", "", active)
         assert r == {"src": "en", "tgt": "fa", "status": "ok", "detail": None}
 
-    def test_persian_flips_to_english(self, core):
+    def test_persian_input_has_nothing_to_translate(self, core):
+        # The model produces Persian only; Persian input with no named
+        # target defaults to fa -> same-language guide (the old flip to
+        # English made the model echo the input).
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction("زبان فارسی یکی از زیباترین زبان‌های جهان است.", None, None, {}, "", "", active)
-        assert r == {"src": "fa", "tgt": "en", "status": "ok", "detail": None}
+        assert r == {"src": "fa", "tgt": "fa", "status": "same_language", "detail": "fa"}
 
-    def test_russian_ambiguous(self, core):
+    def test_persian_to_english_unsupported(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        r = core.resolve_direction("زبان فارسی یکی از زیباترین زبان‌های جهان است.", None, "en", {}, "", "", active)
+        assert r == {"src": "fa", "tgt": "en", "status": "unsupported_pair", "detail": "fa,en"}
+
+    def test_russian_defaults_to_persian(self, core):
+        # fa is the only target the model can produce from Russian: no more
+        # ambiguity guide, it just translates.
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction("Это довольно длинное русское предложение.", None, None, {}, "", "", active)
-        assert r["status"] == "ambiguous_target" and r["detail"] == "ru"
+        assert r == {"src": "ru", "tgt": "fa", "status": "ok", "detail": None}
 
-    def test_chinese_ambiguous(self, core):
+    def test_chinese_defaults_to_persian(self, core):
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction("这是一个足够长的中文句子。", None, None, {}, "", "", active)
-        assert r["status"] == "ambiguous_target" and r["detail"] == "zh"
+        assert r == {"src": "zh", "tgt": "fa", "status": "ok", "detail": None}
 
-    def test_ambiguous_resolved_by_user_valve(self, core):
+    def test_russian_to_english_valve_unsupported(self, core):
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction(
             "Это довольно длинное русское предложение.", None, None,
             {"valves": {"target_lang": "en"}}, "", "", active,
         )
-        assert r == {"src": "ru", "tgt": "en", "status": "ok", "detail": None}
+        assert r == {"src": "ru", "tgt": "en", "status": "unsupported_pair", "detail": "ru,en"}
 
-    def test_ambiguous_resolved_by_system_fallback(self, core):
+    def test_default_fa_wins_over_unsupported_system_target(self, core):
+        # An admin default target the model cannot produce from a
+        # non-English source (zh→ru) must not silently echo the source:
+        # the supported fa default serves instead.
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction("这是一个足够长的中文句子。", None, None, {}, "", "ru", active)
-        assert r == {"src": "zh", "tgt": "ru", "status": "ok", "detail": None}
+        assert r == {"src": "zh", "tgt": "fa", "status": "ok", "detail": None}
+
+    def test_system_target_applies_when_fa_inactive(self, core):
+        # With Persian not active, the system default is consulted — and an
+        # unsupported pair still gets the guide.
+        active = core.parse_active_languages("en,ru,zh")
+        r = core.resolve_direction("这是一个足够长的中文句子。", None, None, {}, "", "ru", active)
+        assert r == {"src": "zh", "tgt": "ru", "status": "unsupported_pair", "detail": "zh,ru"}
+
+    def test_english_targets_any_active_language(self, core):
+        active = core.parse_active_languages("en,fa,ru,zh")
+        for tgt in ("fa", "ru", "zh"):
+            r = core.resolve_direction("The quick brown fox jumps over the lazy dog.", None, tgt, {}, "", "", active)
+            assert r == {"src": "en", "tgt": tgt, "status": "ok", "detail": None}, tgt
 
     def test_target_hint_beats_flip(self, core):
         active = core.parse_active_languages("en,fa,ru,zh")
@@ -382,10 +408,11 @@ class TestResolveDirection:
     def test_legacy_default_pair_reads_as_auto(self, core):
         # Saved pre-2.6 configs kept (en, fa) as the default pair; forcing
         # src=en would mislabel Persian text, so the exact legacy pair is
-        # treated as unset.
+        # treated as unset (Persian input then lands in the
+        # same-language guide, not a silent Persian echo).
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction("زبان فارسی یکی از زیباترین زبان‌های جهان است.", None, None, {}, "en", "fa", active)
-        assert r == {"src": "fa", "tgt": "en", "status": "ok", "detail": None}
+        assert r == {"src": "fa", "tgt": "fa", "status": "same_language", "detail": "fa"}
 
     def test_legacy_user_valve_pair_reads_as_auto(self, core):
         # The same legacy pair saved in the *personal* valves pinned every
@@ -393,11 +420,11 @@ class TestResolveDirection:
         active = core.parse_active_languages("en,fa,ru,zh")
         user = {"valves": {"source_lang": "en", "target_lang": "fa"}}
         r = core.resolve_direction("زبان فارسی یکی از زیباترین زبان‌های جهان است.", None, None, user, "", "", active)
-        assert r == {"src": "fa", "tgt": "en", "status": "ok", "detail": None}
-        # Russian input with the legacy pair must fall to the guide, not a
-        # silent en→fa pin.
+        assert r == {"src": "fa", "tgt": "fa", "status": "same_language", "detail": "fa"}
+        # Russian input with the legacy pair must fall to the supported
+        # ru→fa default, not a silent en→fa pin.
         r = core.resolve_direction("Это довольно длинное русское предложение.", None, None, user, "", "", active)
-        assert r["status"] == "ambiguous_target" and r["detail"] == "ru"
+        assert r == {"src": "ru", "tgt": "fa", "status": "ok", "detail": None}
 
     def test_legacy_user_valve_pair_as_instance(self, core):
         class Valves:
@@ -406,7 +433,7 @@ class TestResolveDirection:
 
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction("زبان فارسی یکی از زیباترین زبان‌های جهان است.", None, None, {"valves": Valves()}, "", "", active)
-        assert r == {"src": "fa", "tgt": "en", "status": "ok", "detail": None}
+        assert r == {"src": "fa", "tgt": "fa", "status": "same_language", "detail": "fa"}
 
     def test_user_valve_names_normalized(self, core):
         # A valve saved with a language *name* (not a code) must map to the
