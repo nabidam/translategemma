@@ -15,6 +15,12 @@
     --served-model-name translategemma --trust-remote-code ...`); model root
     inside it: `/merged` (the SFT-merged checkpoint). Probe with
     `curl localhost:50003/v1/models`.
+  - Prod compose on the GPU host: `/home/dev/projects/ai/prompt/serve/docker-compose.yml`
+    (6-GPU machine; `translategemma` = /merged on GPU 1, host port 7074; the
+    `qwen38` image runs two *other* workloads there — Qwen3.8 and gemma4).
+    `translategemma-hybrid` (base 12b + `--enable-lora --lora-modules
+    tg-fa=/adapter`, same GPU, host port 7075) is the hybrid candidate,
+    side-by-side with /merged for the pre-cutover gate.
   - The checkpoint family is **12B**: the adapter's `adapter_config.json`
     records `base_model_name_or_path = google/translategemma-12b-it`
     (checked 2026-09-17). Any hybrid/second deployment must use that exact
