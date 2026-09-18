@@ -42,7 +42,15 @@
     `docs/2026-09-17_finetune_direction_forgetting_analysis.md` §Option C.
     Gate tooling: `scripts/probe_direction_matrix.py` (directions, per
     endpoint) and `scripts/check_adapter_fidelity.py` (adapter ≈ merged on
-    en→fa).
+    en→fa; default bar 80% — lowered 2026-09-18, see below).
+  - **Known behaviour (measured 2026-09-18): bf16 greedy serving is not
+    bit-stable.** vLLM 0.13 on this stack has a small run-to-run logit
+    jitter; when a sample's top-2 logits are within ~0.06, the argmax flips
+    run-to-run (preposition/word-order level, quality-neutral, chrF vs gold
+    at parity). Not hybrid- or LoRA-specific: today's `/merged` flips on
+    10/100 of this same test set. Fidelity gate bar is therefore
+    80% string + inspected diffs, not 90%. Full evidence:
+    `docs/2026-09-18_hybrid_adapter_serving_runbook.md` §"Step 2 results".
   - **Gotcha (hit 2026-09-18): the raw base in the HF cache does not boot
     under vLLM 0.13.** The Google-published config.json fails
     `ModelConfig` validation — `text_config.rope_parameters` lacks the
