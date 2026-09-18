@@ -93,7 +93,13 @@ Failure signals, in the order they appear in that startup:
 |---|---|---|
 | `rope_parameters should have a 'rope_type' key` | Prepped dir missing or unpached | Redo Step 0 |
 | LoRA module load error naming a module | vLLM's LoRA path doesn't cover that module on this model | Fallback: variant A (two instances, `quantizer` compose service can FP8 them) or the qwen38-image test |
-| KV-cache budget error at 131k context | 0.5 GPU budget too small for the full context | Add `--max-model-len` `8192` to the service command |
+ | KV-cache budget error at 131k context | 0.5 GPU budget too small for the full context | Add `--max-model-len` `8192` to the service command |
+
+Expected, harmless log noise (per vision layer, seen 2026-09-18):
+`model_manager.py ... Regarding multimodal models, vLLM currently only
+supports adding LoRA to language model, vision_tower... will be ignored`.
+The SFT adapter targets text-model linears only, so no LoRA weights exist
+for the vision tower — nothing is dropped.
 
 ## Step 2 — Pre-cutover gate (dev machine)
 
