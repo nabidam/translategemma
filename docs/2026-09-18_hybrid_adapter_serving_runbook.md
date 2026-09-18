@@ -18,8 +18,18 @@ Prod compose: `/home/dev/projects/ai/prompt/serve/docker-compose.yml`
 
 | Service | Weights | GPU | Host port | Role |
 |---|---|---|---|---|
-| `translategemma` | `/merged` (SFT-merged) | 1 | 7074 | Current production + fidelity reference |
-| `translategemma-hybrid` | stock base + `tg-fa` LoRA module | 1 | 7075 | Candidate (half the GPU budget, side by side) |
+| `translategemma` | `/merged` (SFT-merged) | 1 | 7074 | Current production + fidelity reference (runs at **0.45** during the gate window — see memory note) |
+| `translategemma-hybrid` | stock base + `tg-fa` LoRA module | 1 | 7075 | Candidate at **0.5** |
+
+**GPU 1 memory arithmetic (measured 2026-09-18, H200 NVL 143.8 GiB):**
+each vLLM instance carries ~2 GiB of overhead (CUDA context, NCCL, CUDA
+graphs, allocator) *on top of* its `util × total` reservation — the hybrid
+at 0.5 actually holds 73.6 GiB. Two 0.5 instances on one GPU claim
+100% + 4 GiB and can never coexist; the second one to start dies with
+`ValueError: Free memory on device ... less than desired GPU memory
+utilization`. So the gate window runs the reference at **0.45** next to
+the hybrid's 0.5. After cutover the hybrid takes the whole GPU and goes to
+**0.85**.
 
 `/v1/models` on 7075 lists both `translategemma` (base only) and `tg-fa`
 (base + adapter). The gateway runs on a separate machine and reaches the
@@ -94,12 +104,18 @@ Failure signals, in the order they appear in that startup:
 | `rope_parameters should have a 'rope_type' key` | Prepped dir missing or unpached | Redo Step 0 |
 | LoRA module load error naming a module | vLLM's LoRA path doesn't cover that module on this model | Fallback: variant A (two instances, `quantizer` compose service can FP8 them) or the qwen38-image test |
  | KV-cache budget error at 131k context | 0.5 GPU budget too small for the full context | Add `--max-model-len` `8192` to the service command |
+ | `ValueError: Free memory on device ... less than desired GPU memory utilization` | Two instances over-reserve the shared GPU (see memory note) | Drop the service that starts second to 0.45 for the gate window, restart it |
 
 Expected, harmless log noise (per vision layer, seen 2026-09-18):
 `model_manager.py ... Regarding multimodal models, vLLM currently only
 supports adding LoRA to language model, vision_tower... will be ignored`.
 The SFT adapter targets text-model linears only, so no LoRA weights exist
-for the vision tower — nothing is dropped.
+for the vision tower — nothing is dropped. Same noise:
+`The tokenizer you are loading from ... with an incorrect regex pattern:
+.../Mistral-Small-3.1-24B-Instruct-2503/discussions/84 ...` — a vLLM
+false positive that fires on Gemma tokenizers (their pre-tokenization regex
+matches the Mistral pattern); tokenization is correct, and `/merged` has
+carried this warning since it was first deployed.
 
 ## Step 2 — Pre-cutover gate (dev machine)
 
@@ -179,5 +195,8 @@ construction.
   `scripts/translation_core.py`) — fa→en and the other pairs are now
   actually served — and update `docs/OPENWEBUI_INTEGRATION.md` §8 and the
   "model capability limit" note in `AGENTS.md`.
-- Optionally stop the `translategemma` (`/merged`) service to reclaim half
-  of GPU 1; keep it around a week as the fidelity reference.
+- Optionally stop the `translategemma` (`/merged`) service to reclaim
+  GPU 1; keep it around a week as the fidelity reference. Once it is down,
+  raise the hybrid's `--gpu-memory-utilization` from 0.5 to **0.85** and
+  recreate the service (the 0.5/0.45 split was only for the side-by-side
+  gate window — see memory note).
