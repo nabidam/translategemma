@@ -57,6 +57,15 @@ class TestSettingsValidation:
         assert single_settings("adapter").served_system is System.ADAPTER
         assert single_settings("base").vllm_adapter_model is None
 
+    def test_adapter_model_reads_the_documented_env_name(self, monkeypatch):
+        # Regression: the field name derives TG_VLLM_ADAPTER_MODEL, but the
+        # documented name (api/.env.example, runbook, prod .env) is
+        # TG_VLLM_MODEL_ADAPTER — the first cutover was silently ignored.
+        monkeypatch.setenv("TG_VLLM_MODEL_ADAPTER", "tg-fa")
+        monkeypatch.setenv("TG_SERVED_SYSTEM", "base")
+        settings = Settings()
+        assert settings.vllm_adapter_model == "tg-fa"
+
 
 class TestRouteSystem:
     def test_only_en_to_fa_goes_to_the_adapter(self):

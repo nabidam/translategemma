@@ -18,7 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -52,6 +52,9 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # Lets constructors keep passing vllm_adapter_model by field name now
+        # that it carries a validation_alias (see below).
+        populate_by_name=True,
         # `model_` is a Pydantic-protected namespace, which base_model_id's
         # neighbours (vllm_model) would otherwise warn about. Serving fields
         # keep the training vocabulary, so the protection is dropped rather
@@ -74,7 +77,12 @@ class Settings(BaseSettings):
     # this model name; every other request carries vllm_model. Unset (the
     # default) = today's single-model upstream, and nothing here changes.
     # Setting it implies served_system is "base" — see _validate_and_resolve.
-    vllm_adapter_model: str | None = None
+    # Documented (and .env.example / compose) as TG_VLLM_MODEL_ADAPTER; the
+    # field-name-derived TG_VLLM_ADAPTER_MODEL is also accepted.
+    vllm_adapter_model: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("TG_VLLM_MODEL_ADAPTER", "TG_VLLM_ADAPTER_MODEL"),
+    )
     vllm_api_key: str | None = None
     # Seconds. A cold vLLM still compiling CUDA graphs, or a 512-token
     # generation on a busy server, both live well inside this.
