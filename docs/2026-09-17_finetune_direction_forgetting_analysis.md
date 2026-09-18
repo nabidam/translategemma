@@ -303,6 +303,18 @@ vLLM version and diff cannot be audited here, and it buys nothing for
 Gemma3. If the v0.13 LoRA path fails at runtime, trying qwen38 is the
 fallback test, not the plan.
 
+**Base config gotcha (hit 2026-09-18 on the GPU host):** the stock base
+served straight from the HF cache snapshot dies at startup — vLLM 0.13's
+`ModelConfig` validation rejects the Google-published config.json:
+`text_config.rope_parameters should have a 'rope_type' key` (it carries
+`{"factor": 8.0}` only). The merged checkpoint's config passes the same
+validation because the merge re-saves it through transformers, which fills
+in `"rope_type": "linear"` (plus `rope_scaling`/`rope_theta` siblings). So
+the hybrid serves a **prepped base dir**: a copy of the cache snapshot with
+that one key added to `text_config.rope_parameters`
+(`.../merged/translategemma-12b-it-base`, recipe in the prod compose). The
+raw cache snapshot stays untouched.
+
 **Pre-cutover gate (extends §5):**
 1. `scripts/probe_direction_matrix.py --model tg-fa` → en→fa (and every
    →fa cell kept on the adapter) PASS; `--model translategemma` → all 12

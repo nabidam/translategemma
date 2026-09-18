@@ -43,6 +43,14 @@
     Gate tooling: `scripts/probe_direction_matrix.py` (directions, per
     endpoint) and `scripts/check_adapter_fidelity.py` (adapter ≈ merged on
     en→fa).
+  - **Gotcha (hit 2026-09-18): the raw base in the HF cache does not boot
+    under vLLM 0.13.** The Google-published config.json fails
+    `ModelConfig` validation — `text_config.rope_parameters` lacks the
+    `rope_type` key — while `/merged`'s config passes because the merge
+    re-saves it through transformers, which fills it in. Serve a *prepped*
+    base dir (copy of the cache snapshot + `rope_parameters.rope_type="linear"`)
+    from `/home/hrms/projects/code/merged/translategemma-12b-it-base`; recipe
+    in the prod compose.
   - The chat template lives in a **standalone `/merged/chat_template.jinja`**
     file — `tokenizer_config.json` carries no `chat_template` key. Any local
     tokenizer copy for the gateway must include that jinja file, or
