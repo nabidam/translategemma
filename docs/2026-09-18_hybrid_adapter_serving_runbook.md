@@ -11,6 +11,13 @@ breaks simply never touch it.
 Code behind this: branch `feat/hybrid-adapter-serving` (`api/` router +
 `scripts/probe_direction_matrix.py` + `scripts/check_adapter_fidelity.py`).
 
+**Status (2026-09-18): cutover performed and verified.** The gateway (WSL
+box, :8888) fronts 7075 with `adapter_model=tg-fa`: en→fa → adapter, every
+other direction → base. fa→en now answers English — the original
+"always translates to Persian" bug is gone for users. One catch hit and
+fixed along the way: the adapter env var was silently ignored at first
+(design bug — see Step 3 verification).
+
 ## Layout (GPU host)
 
 Prod compose: `/home/dev/projects/ai/prompt/serve/docker-compose.yml`
@@ -223,6 +230,14 @@ curl -s localhost:8000/model-info | grep -E 'served_system|adapter_model'   # "b
 # fa→en   → "system":"base", ENGLISH output — the echo is fixed
 # en→ru / ru→en → "system":"base"
 ```
+
+`adapter_model` must be **non-null**. If it is `null`, the adapter env var
+was not picked up and the gateway silently serves *everything* from the
+base — en→fa still translates (the base can do it), so nothing errors. The
+first cutover hit exactly this: the `vllm_adapter_model` field derived the
+env name `TG_VLLM_ADAPTER_MODEL` while the env said `TG_VLLM_MODEL_ADAPTER`,
+and `extra="ignore"` dropped it without complaint. Fixed by an alias in
+`api/config.py` (commit `38a527f`) + an env-level regression test.
 
 **Rollback** (no redeploy anywhere): point `TG_VLLM_BASE_URL` back at 7074,
 unset `TG_VLLM_MODEL_ADAPTER`, `TG_SERVED_SYSTEM=adapter`. Unset

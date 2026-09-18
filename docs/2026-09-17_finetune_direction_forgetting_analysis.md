@@ -247,7 +247,7 @@ search, not a fix.
    base attention routing survives.
 4. **Gate the release** (Section 5) before any merge ships.
 
-### Option C — Hybrid serving (no retraining, keeps the best of both) — **chosen plan (2026-09-17)**
+### Option C — Hybrid serving (no retraining, keeps the best of both) — **chosen (2026-09-17), deployed 2026-09-18**
 
 Operational runbook (paths, bring-up, gate, cutover, rollback):
 `docs/2026-09-18_hybrid_adapter_serving_runbook.md`.

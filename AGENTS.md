@@ -32,7 +32,8 @@
     `Gemma3ForConditionalGeneration` implements `SupportsLoRA` in v0.13.0
     source, with a packed-module mapping covering the adapter's all-linear
     targets.
-  - **Hybrid serving (in flight, branch `feat/hybrid-adapter-serving`)**:
+  - **Hybrid serving (LIVE since 2026-09-18, branch
+    `feat/hybrid-adapter-serving`)**:
     one instance, stock base + `--enable-lora --max-loras 1 --max-lora-rank
     16 --lora-modules tg-fa=<adapter-dir>`; `/v1/models` lists `translategemma`
     (base) and `tg-fa` (base+adapter). Gateway routes per direction behind
@@ -65,18 +66,18 @@
     tokenizer copy for the gateway must include that jinja file, or
     `apply_chat_template` fails.
   - **Model capability limit (verified 2026-09-17 against the live
-    `/merged`)**: the SFT-merged checkpoint follows the template's language
-    instruction only when the source is English (en→fa, en→ru, ... work).
-    With a non-English source it ignores `target_lang_code` and reproduces
-    the source language (fa→en, fa→ru, ru→en, zh→en all echo the input);
-    Persian output works from any source (ru→fa, zh→fa). "Always translates
-    to Persian" from Persian input is this model limit, not an API bug.
-     Root cause, mechanism, and fix options (merge-scale scan, mirror-data
-     retrain + replay, hybrid serving, release gate):
-     `docs/2026-09-17_finetune_direction_forgetting_analysis.md`. The
-     routing fix (hybrid serving: en→fa on the adapter, all other pairs on
-     the stock 12b base) is in flight on branch `feat/hybrid-adapter-serving`;
-     until that cutover the limit stands.
+    `/merged`; routed around 2026-09-18)**: the SFT-merged checkpoint
+    follows the template's language instruction only when the source is
+    English (en→fa, en→ru, ... work). With a non-English source it ignores
+    `target_lang_code` and reproduces the source language (fa→en, fa→ru,
+    ru→en, zh→en all echo the input); Persian output works from any source
+    (ru→fa, zh→fa). "Always translates to Persian" from Persian input is
+    this model limit, not an API bug — but users no longer hit it: the live
+    hybrid gateway routes only en→fa to the adapter and every other pair to
+    the stock 12b base (all 55 languages both ways). The SFT checkpoint
+    itself is unchanged. Root cause, mechanism, and fix options (merge-scale
+    scan, mirror-data retrain + replay, hybrid serving, release gate):
+    `docs/2026-09-17_finetune_direction_forgetting_analysis.md`.
 - The gateway (`api/`) is a **light** service — it holds only the tokenizer
   and renders prompts, no weights — so it can run on this machine against the
   forwarded vLLM (see `api/.env.example`; set the two `TG_VLLM_*` values above
