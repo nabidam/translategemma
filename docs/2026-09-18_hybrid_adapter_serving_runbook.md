@@ -1,0 +1,155 @@
+# Hybrid adapter serving — runbook (2026-09-18)
+
+Deployment procedure for the chosen fix (Option C, variant B) from
+`docs/2026-09-17_finetune_direction_forgetting_analysis.md`: one vLLM
+instance serving the **stock 12b base** with the **SFT adapter as a LoRA
+module**; the gateway routes **en→fa → adapter** and **every other
+direction (incl. fa→en, which the adapter cannot do) → base**. The stock
+base does all 55 languages both ways, so the pairs the SFT checkpoint
+breaks simply never touch it.
+
+Code behind this: branch `feat/hybrid-adapter-serving` (`api/` router +
+`scripts/probe_direction_matrix.py` + `scripts/check_adapter_fidelity.py`).
+
+## Layout (GPU host)
+
+Prod compose: `/home/dev/projects/ai/prompt/serve/docker-compose.yml`
+(6-GPU machine).
+
+| Service | Weights | GPU | Host port | Role |
+|---|---|---|---|---|
+| `translategemma` | `/merged` (SFT-merged) | 1 | 7074 | Current production + fidelity reference |
+| `translategemma-hybrid` | stock base + `tg-fa` LoRA module | 1 | 7075 | Candidate (half the GPU budget, side by side) |
+
+`/v1/models` on 7075 lists both `translategemma` (base only) and `tg-fa`
+(base + adapter). The gateway runs on a separate machine and reaches the
+host over the existing SSH forwards (`50003 → 7074` today; add
+`50004 → 7075` for the gate).
+
+## Step 0 — Prepped base dir (GPU host, one-time)
+
+The stock base must be served from a **prepped dir**, not the raw HF cache
+snapshot. The Google-published `config.json` in the snapshot fails vLLM
+0.13's `ModelConfig` validation — `text_config.rope_parameters` carries
+`{"factor": 8.0}` only, and vLLM requires a `rope_type` key. `/merged`'s
+config passes the same validation because the merge re-saves it through
+transformers, which fills in `"rope_type": "linear"`. Prepping = copy of
+the snapshot + that one key; the cache stays untouched:
+
+```
+DEST=/home/hrms/projects/code/merged/translategemma-12b-it-base
+mkdir -p $DEST
+cp -rL /home/hrms/projects/offline_assets/models/hub/models--google--translategemma-12b-it/snapshots/d1b225e1caa17f1ddc7e62065d8637d0923f34e2/. $DEST/
+python3 -c "import json; p='$DEST/config.json'; c=json.load(open(p)); print('before:', c['text_config']['rope_parameters']); c['text_config']['rope_parameters'].setdefault('rope_type','linear'); json.dump(c, open(p,'w'), indent=2); print('after:', c['text_config']['rope_parameters'])"
+```
+
+`cp -rL` dereferences the cache's blob symlinks, so the result is a
+standalone directory. The `print` before/after must show `rope_type`
+appearing and `factor` untouched. If the before/after differs from that
+(e.g. a different `factor`), stop and check the source snapshot before
+serving.
+
+## Step 1 — Bring up the hybrid (GPU host)
+
+```
+cd /home/dev/projects/ai/prompt/serve
+docker compose up -d translategemma-hybrid
+docker compose logs -f translategemma-hybrid
+```
+
+Load takes minutes (12B + CUDA graph capture). Success looks like
+`/v1/models` answering with both model names:
+
+```
+curl -s localhost:7075/v1/models | grep '"id"'
+# expect: "translategemma" and "tg-fa"
+```
+
+Failure signals, in the order they appear in that startup:
+
+| Signal in the log | Meaning | Action |
+|---|---|---|
+| `rope_parameters should have a 'rope_type' key` | Prepped dir missing or unpached | Redo Step 0 |
+| LoRA module load error naming a module | vLLM's LoRA path doesn't cover that module on this model | Fallback: variant A (two instances, `quantizer` compose service can FP8 them) or the qwen38-image test |
+| KV-cache budget error at 131k context | 0.5 GPU budget too small for the full context | Add `--max-model-len` `8192` to the service command |
+
+## Step 2 — Pre-cutover gate (dev machine)
+
+Add the second forward next to the existing one, then run the checks in
+order; each has a hard pass bar. `--tokenizer-dir` is any local copy of
+the base's tokenizer files **including the standalone `chat_template.jinja`**
+(the template is not inside `tokenizer_config.json` — see `AGENTS.md`).
+
+```
+ssh -N -f -L 50004:localhost:7075 <gpu-host>
+```
+
+**2a — adapter side: en→fa must PASS** (other cells are informational):
+
+```
+/tmp/opencode/tgvenv/bin/python scripts/probe_direction_matrix.py \
+  --vllm-url http://localhost:50004/v1 --model tg-fa \
+  --tokenizer-dir <tokenizer dir>
+```
+
+**2b — base side: ALL 12 cells must PASS.** This proves the stock base is
+fully bidirectional on *this* vLLM build — the hybrid's whole premise. Any
+non-PASS cell here means that pair is not actually fixed; escalate before
+cutover.
+
+```
+/tmp/opencode/tgvenv/bin/python scripts/probe_direction_matrix.py \
+  --vllm-url http://localhost:50004/v1 --model translategemma \
+  --tokenizer-dir <tokenizer dir>
+```
+
+**2c — fidelity: `tg-fa` ≈ today's `/merged`** (reference 50003, candidate
+50004). Same gateway rendering on both sides, so the only variable is the
+weights. Pass: normalised agreement ≥ 90% (expect 95–100%; a few greedy
+tie flips under bf16 are normal).
+
+```
+/tmp/opencode/tgvenv/bin/python scripts/check_adapter_fidelity.py \
+  --ref-url http://localhost:50003/v1 --ref-model translategemma \
+  --cand-url http://localhost:50004/v1 --cand-model tg-fa \
+  --tokenizer-dir <tokenizer dir> --max-samples 25
+```
+
+**2d — latency:** a few timed en→fa requests against 7075/`tg-fa` vs 7074;
+the per-request LoRA overhead should keep the adapter path within ~10–20%.
+Base-pair latency should match today's.
+
+## Step 3 — Cutover (gateway machine, its `.env`)
+
+```
+TG_VLLM_BASE_URL=http://<gpu-host>:7075/v1
+TG_VLLM_MODEL=translategemma        # unchanged
+TG_VLLM_MODEL_ADAPTER=tg-fa         # NEW — en→fa goes here
+TG_SERVED_SYSTEM=base               # was: adapter
+TG_ADAPTER_PATH=<adapter dir>       # provenance only
+```
+
+`TG_BASE_MODEL_ID`/`TG_TOKENIZER_PATH` keep pointing at the base's
+tokenizer files (same family as `/merged`'s). Restart the gateway, then
+verify:
+
+```
+curl -s localhost:8000/model-info | grep -E 'served_system|adapter_model'   # "base" + "tg-fa"
+# en→fa   → "system":"adapter", Persian output (domain path preserved)
+# fa→en   → "system":"base", ENGLISH output — the echo is fixed
+# en→ru / ru→en → "system":"base"
+```
+
+**Rollback** (no redeploy anywhere): point `TG_VLLM_BASE_URL` back at 7074,
+unset `TG_VLLM_MODEL_ADAPTER`, `TG_SERVED_SYSTEM=adapter`. Unset
+`TG_VLLM_MODEL_ADAPTER` is exactly today's single-model behaviour by
+construction.
+
+## After the cutover soaks
+
+- Front ends v2.8.0: relax the guard matrix (`_pair_supported` in
+  `scripts/translation_core.py`) — fa→en and the other pairs are now
+  actually served — and update `docs/OPENWEBUI_INTEGRATION.md` §8 and the
+  "model capability limit" note in `AGENTS.md`.
+- Optionally stop the `translategemma` (`/merged`) service to reclaim half
+  of GPU 1; keep it around a week as the fidelity reference.

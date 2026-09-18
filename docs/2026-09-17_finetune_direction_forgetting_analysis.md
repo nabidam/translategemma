@@ -249,6 +249,9 @@ search, not a fix.
 
 ### Option C — Hybrid serving (no retraining, keeps the best of both) — **chosen plan (2026-09-17)**
 
+Operational runbook (paths, bring-up, gate, cutover, rollback):
+`docs/2026-09-18_hybrid_adapter_serving_runbook.md`.
+
 The adapter (or its merge) answers where it is good; the **stock base model**
 answers everything else. The base is `google/translategemma-12b-it` —
 confirmed by the adapter's `adapter_config.json:base_model_name_or_path`
@@ -312,8 +315,10 @@ validation because the merge re-saves it through transformers, which fills
 in `"rope_type": "linear"` (plus `rope_scaling`/`rope_theta` siblings). So
 the hybrid serves a **prepped base dir**: a copy of the cache snapshot with
 that one key added to `text_config.rope_parameters`
-(`.../merged/translategemma-12b-it-base`, recipe in the prod compose). The
-raw cache snapshot stays untouched.
+(`/home/hrms/projects/code/merged/translategemma-12b-it-base`; prep recipe
+and the full bring-up/gate/cutover procedure:
+`docs/2026-09-18_hybrid_adapter_serving_runbook.md`). The raw cache
+snapshot stays untouched.
 
 **Pre-cutover gate (extends §5):**
 1. `scripts/probe_direction_matrix.py --model tg-fa` → en→fa (and every

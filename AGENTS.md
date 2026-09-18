@@ -49,8 +49,9 @@
     `rope_type` key — while `/merged`'s config passes because the merge
     re-saves it through transformers, which fills it in. Serve a *prepped*
     base dir (copy of the cache snapshot + `rope_parameters.rope_type="linear"`)
-    from `/home/hrms/projects/code/merged/translategemma-12b-it-base`; recipe
-    in the prod compose.
+    from `/home/hrms/projects/code/merged/translategemma-12b-it-base`;
+    recipe + full procedure in
+    `docs/2026-09-18_hybrid_adapter_serving_runbook.md`.
   - The chat template lives in a **standalone `/merged/chat_template.jinja`**
     file — `tokenizer_config.json` carries no `chat_template` key. Any local
     tokenizer copy for the gateway must include that jinja file, or
