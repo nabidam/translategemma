@@ -280,9 +280,9 @@ class TestDirection:
         assert calls[0]["target_lang"] == "fa"
 
     def test_persian_input_gets_same_language_guide_no_call(self, monkeypatch):
-        # The model produces Persian only, so Persian input with no named
-        # target is a same-language guide (in the user's language — the
-        # message is Persian), never a silent Persian echo.
+        # The target defaults to Persian (product default), so Persian
+        # input with no named target is a same-language guide (in the
+        # user's language — the message is Persian), never a silent echo.
         module = _load_pipe(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
@@ -290,19 +290,20 @@ class TestDirection:
         assert calls == []
         assert "از پیش فارسی" in out
 
-    def test_persian_input_to_english_gets_unsupported_guide(self, monkeypatch):
+    def test_persian_input_to_english_translates(self, monkeypatch):
+        # Hybrid serving (2026-09-18): fa→en routes to the stock base —
+        # the former "always Persian" echo is fixed, so this translates.
         module = _load_pipe(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
         out = _run_pipe(module, body={"messages": [user_msg(self.FA_DOC + " to English")], "stream": False})
-        assert calls == []
-        # The guide is localized to the user's language (Persian here):
-        # Persian cannot be translated into English by this model.
-        assert "نمی‌تواند فارسی را به انگلیسی ترجمه کند" in out
+        assert out == "TRANSLATION_OUTPUT"
+        assert calls[0]["source_lang"] == "fa"
+        assert calls[0]["target_lang"] == "en"
 
     def test_russian_input_translates_to_persian(self, monkeypatch):
-        # fa is the only target the model produces from Russian: no guide,
-        # it just translates ru→fa.
+        # The target defaults to Persian for every source (product
+        # default): no guide, it just translates ru→fa.
         module = _load_pipe(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
@@ -324,11 +325,11 @@ class TestDirection:
         assert calls[0]["source_lang"] == "ru"
         assert calls[0]["target_lang"] == "fa"
 
-    def test_followup_unsupported_target_gets_guide_no_call(self, monkeypatch):
+    def test_followup_to_english_translates(self, monkeypatch):
         # The stateless answer to a guide: just "to English" — the Russian
-        # doc comes back from history, but ru→en is not a pair the deployed
-        # model can do (it would echo Russian), so a guide is relayed
-        # instead of a silently wrong translation.
+        # doc comes back from history and is translated ru→en (hybrid
+        # serving, 2026-09-18; the pre-2.8 behaviour was the
+        # unsupported-pair guide).
         module = _load_pipe(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
@@ -338,12 +339,13 @@ class TestDirection:
             user_msg("to English"),
         ]
         out = _run_pipe(module, body={"messages": messages, "stream": False})
-        assert calls == []
-        assert "translates Russian into Persian only" in out
+        assert out == "TRANSLATION_OUTPUT"
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "en"
 
-    def test_followup_unsupported_target_guide_localized_persian(self, monkeypatch):
-        # The guide follows the language of the USER message: a Persian
-        # "به انگلیسی" gets the Persian unsupported-pair guide.
+    def test_followup_persian_directive_to_english_translates(self, monkeypatch):
+        # A Persian "به انگلیسی" follow-up is parsed as a directive like
+        # its English twin: the Russian doc is translated ru→en.
         module = _load_pipe(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
@@ -353,8 +355,9 @@ class TestDirection:
             user_msg("به انگلیسی"),
         ]
         out = _run_pipe(module, body={"messages": messages, "stream": False})
-        assert calls == []
-        assert "فقط به فارسی" in out
+        assert out == "TRANSLATION_OUTPUT"
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "en"
 
     def test_inline_target_with_pasted_text(self, monkeypatch):
         module = _load_pipe(monkeypatch)
@@ -395,9 +398,9 @@ class TestDirection:
         )
         assert calls[0]["target_lang"] == "ru"
 
-    def test_user_valve_unsupported_target_gets_guide(self, monkeypatch):
-        # A personal default target outside the model's matrix (ru→zh)
-        # must not silently echo the source — it gets the guide.
+    def test_user_valve_target_zh_translates(self, monkeypatch):
+        # Hybrid serving (2026-09-18): a personal default target (ru→zh)
+        # is a supported pair — it translates, no guide.
         module = _load_pipe(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
@@ -406,8 +409,9 @@ class TestDirection:
             body={"messages": [user_msg(self.RU_DOC)], "stream": False},
             __user__={"id": "u1", "valves": {"target_lang": "zh"}},
         )
-        assert calls == []
-        assert "Persian only" in out
+        assert out == "TRANSLATION_OUTPUT"
+        assert calls[0]["source_lang"] == "ru"
+        assert calls[0]["target_lang"] == "zh"
 
     def test_system_fallback_target_silences_guide(self, monkeypatch):
         module = _load_pipe(monkeypatch)

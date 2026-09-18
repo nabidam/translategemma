@@ -1,8 +1,8 @@
 """
 title: TranslateGemma Translation Tool (Context & File Aware)
 author: TranslateGemma Team
-description: High-accuracy translation using finetuned TranslateGemma 27B. Self-resolves the text to translate from uploaded documents, conversation context, and inline text — no manual copy/paste by the model. Never falls back to the system prompt. Strips non-translatable artifacts (base64 image blobs, HTML) before translating. Every successful translation is attached to the chat as a downloadable file (stored in OpenWebUI file storage); large translations are delivered as that file alone, with a short acknowledgement instead of making the base model re-emit them. Languages: the source is auto-detected and the target defaults to Persian (the deployed model translates non-English sources into Persian only; English input can target any active language); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian"); when the direction is missing, ambiguous, or not supported by the model the tool returns a guide for the user to relay verbatim.
-version: 2.7.0
+description: High-accuracy translation using finetuned TranslateGemma 12B. Self-resolves the text to translate from uploaded documents, conversation context, and inline text — no manual copy/paste by the model. Never falls back to the system prompt. Strips non-translatable artifacts (base64 image blobs, HTML) before translating. Every successful translation is attached to the chat as a downloadable file (stored in OpenWebUI file storage); large translations are delivered as that file alone, with a short acknowledgement instead of making the base model re-emit them. Languages: the source is auto-detected and the target defaults to Persian; every active language pair is supported in both directions (English→Persian runs on the finetuned adapter, every other direction on the stock base); the user can name the target or the pair in English or Persian ("to English", "به فارسی", "English to Russian"); when the direction is missing, ambiguous, or the language is not active the tool returns a guide for the user to relay verbatim.
+version: 2.8.0
 license: MIT
 requirements: requests, pydantic
 """
@@ -48,11 +48,7 @@ class Tools:
             default="",
             description=(
                 "Fallback target when the user names none and Persian is not "
-                "in ACTIVE_LANGUAGES (blank = ask the user with a guide). "
-                "The deployed model translates non-English sources into "
-                "Persian only, so a non-Persian value here yields an "
-                "unsupported-pair guide for ru/zh input rather than a silent "
-                "echo"
+                "in ACTIVE_LANGUAGES (blank = ask the user with a guide)"
             ),
         )
         MAX_NEW_TOKENS: int = Field(
@@ -116,9 +112,9 @@ class Tools:
         __event_emitter__: Optional[Callable[[dict], Any]] = None,
     ) -> str:
         """
-        Translates text, documents, or conversation context using finetuned TranslateGemma 27B. ALWAYS translate the ENTIRE content — never a summary or partial excerpt, and never ask the user whether to translate all or part. A file/document attached with no instruction is a complete request to translate it in full (target auto: Persian — the model's only output for non-English sources).
+        Translates text, documents, or conversation context using finetuned TranslateGemma 12B. ALWAYS translate the ENTIRE content — never a summary or partial excerpt, and never ask the user whether to translate all or part. A file/document attached with no instruction is a complete request to translate it in full (target auto: Persian — the product default).
 
-        Languages are decided deterministically: a /translate command > direction words in the user's own message ("to English", "به فارسی", "English to Russian") > explicit source_lang/target_lang (fill these ONLY when the user names a language in words the tool cannot parse; otherwise leave them empty — stale defaults such as the old en→fa pair are ignored) > the user's personal valves > auto (source detected from the text, target defaults to Persian). The deployed model translates non-English sources into Persian only and English into any active language; a pair outside that matrix (e.g. Persian→English) returns an unsupported-pair GUIDE instead of a silently wrong translation. When the direction cannot be decided, or the language is not active, the tool likewise returns a GUIDE — a short user instruction. Relay a guide VERBATIM, word for word, in its original language, and stop; never answer the guide yourself.
+        Languages are decided deterministically: a /translate command > direction words in the user's own message ("to English", "به فارسی", "English to Russian") > explicit source_lang/target_lang (fill these ONLY when the user names a language in words the tool cannot parse; otherwise leave them empty — stale defaults such as the old en→fa pair are ignored) > the user's personal valves > auto (source detected from the text, target defaults to Persian). Every active language pair is supported in both directions (English→Persian runs on the finetuned adapter; every other direction runs on the stock base), so any active pair the user names is translated. When the direction cannot be decided, or the language is not active, the tool returns a GUIDE — a short user instruction. Relay a guide VERBATIM, word for word, in its original language, and stop; never answer the guide yourself.
 
         :param text: Text to translate. For uploaded files and references like 'this' or 'the above', leave it empty or pass 'this' — the tool locates the document/message itself. Pass inline/pasted text here verbatim. `/translate [src] [tgt] ...` and `/translate <code> ...` are also accepted.
         :param source_lang: Source language code or name (e.g. 'en', 'fa', 'russian').
@@ -167,8 +163,7 @@ class Tools:
 
         # Direction: explicit args > /translate command > inline directive >
         # user valves > auto (source detected; target defaults to Persian —
-        # the deployed model only translates non-English sources into
-        # Persian; unsupported pairs get a guide, never a silent echo)
+        # the product default; every active pair is supported)
         # > system fallback > a localized guide. Resolved on `resolved or ""`
         # so a bare language message ("to German") gets the inactive-language
         # guide even when there is no text yet.

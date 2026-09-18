@@ -320,21 +320,22 @@ class TestResolveDirection:
         assert r == {"src": "en", "tgt": "fa", "status": "ok", "detail": None}
 
     def test_persian_input_has_nothing_to_translate(self, core):
-        # The model produces Persian only; Persian input with no named
-        # target defaults to fa -> same-language guide (the old flip to
-        # English made the model echo the input).
+        # The target defaults to Persian (product default); Persian input
+        # with no named target lands in the same-language guard.
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction("زبان فارسی یکی از زیباترین زبان‌های جهان است.", None, None, {}, "", "", active)
         assert r == {"src": "fa", "tgt": "fa", "status": "same_language", "detail": "fa"}
 
-    def test_persian_to_english_unsupported(self, core):
+    def test_persian_to_english_is_supported(self, core):
+        # Hybrid serving (2026-09-18): fa→en routes to the stock base —
+        # the former "always Persian" echo is fixed, so this pair resolves.
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction("زبان فارسی یکی از زیباترین زبان‌های جهان است.", None, "en", {}, "", "", active)
-        assert r == {"src": "fa", "tgt": "en", "status": "unsupported_pair", "detail": "fa,en"}
+        assert r == {"src": "fa", "tgt": "en", "status": "ok", "detail": None}
 
     def test_russian_defaults_to_persian(self, core):
-        # fa is the only target the model can produce from Russian: no more
-        # ambiguity guide, it just translates.
+        # The target defaults to Persian for every source (product
+        # default): no ambiguity guide, it just translates.
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction("Это довольно длинное русское предложение.", None, None, {}, "", "", active)
         assert r == {"src": "ru", "tgt": "fa", "status": "ok", "detail": None}
@@ -344,28 +345,30 @@ class TestResolveDirection:
         r = core.resolve_direction("这是一个足够长的中文句子。", None, None, {}, "", "", active)
         assert r == {"src": "zh", "tgt": "fa", "status": "ok", "detail": None}
 
-    def test_russian_to_english_valve_unsupported(self, core):
+    def test_russian_to_english_valve_translates(self, core):
+        # Hybrid serving (2026-09-18): every active pair is supported, so a
+        # personal target valve of "en" on Russian input just resolves.
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction(
             "Это довольно длинное русское предложение.", None, None,
             {"valves": {"target_lang": "en"}}, "", "", active,
         )
-        assert r == {"src": "ru", "tgt": "en", "status": "unsupported_pair", "detail": "ru,en"}
+        assert r == {"src": "ru", "tgt": "en", "status": "ok", "detail": None}
 
-    def test_default_fa_wins_over_unsupported_system_target(self, core):
-        # An admin default target the model cannot produce from a
-        # non-English source (zh→ru) must not silently echo the source:
-        # the supported fa default serves instead.
+    def test_default_fa_precedes_system_target(self, core):
+        # The Persian product default wins over the admin default target
+        # while Persian is active; the system target is only consulted
+        # when Persian is not in the active set.
         active = core.parse_active_languages("en,fa,ru,zh")
         r = core.resolve_direction("这是一个足够长的中文句子。", None, None, {}, "", "ru", active)
         assert r == {"src": "zh", "tgt": "fa", "status": "ok", "detail": None}
 
     def test_system_target_applies_when_fa_inactive(self, core):
-        # With Persian not active, the system default is consulted — and an
-        # unsupported pair still gets the guide.
+        # With Persian not active, the system default is consulted — and
+        # zh→ru is a supported pair (hybrid serving, 2026-09-18).
         active = core.parse_active_languages("en,ru,zh")
         r = core.resolve_direction("这是一个足够长的中文句子。", None, None, {}, "", "ru", active)
-        assert r == {"src": "zh", "tgt": "ru", "status": "unsupported_pair", "detail": "zh,ru"}
+        assert r == {"src": "zh", "tgt": "ru", "status": "ok", "detail": None}
 
     def test_english_targets_any_active_language(self, core):
         active = core.parse_active_languages("en,fa,ru,zh")
