@@ -30,11 +30,11 @@ host over the existing SSH forwards (`50003 → 7074` today; add
 
 The stock base must be served from a **prepped dir**, not the raw HF cache
 snapshot. The Google-published `config.json` in the snapshot fails vLLM
-0.13's `ModelConfig` validation — `text_config.rope_parameters` carries
-`{"factor": 8.0}` only, and vLLM requires a `rope_type` key. `/merged`'s
-config passes the same validation because the merge re-saves it through
-transformers, which fills in `"rope_type": "linear"`. Prepping = copy of
-the snapshot + that one key; the cache stays untouched:
+0.13's `ModelConfig` validation — `text_config.rope_parameters` lacks a
+top-level `rope_type` key. `/merged`'s config passes the same validation
+because the merge re-saves it through transformers, which fills
+`"rope_type": "linear"` in. Prepping = copy of the snapshot + that one key;
+the cache stays untouched:
 
 ```
 DEST=/home/hrms/projects/code/merged/translategemma-12b-it-base
@@ -48,6 +48,28 @@ standalone directory. The `print` before/after must show `rope_type`
 appearing and `factor` untouched. If the before/after differs from that
 (e.g. a different `factor`), stop and check the source snapshot before
 serving.
+
+The snapshot's `text_config.rope_parameters` is in the **transformers-v5
+nested form** (`full_attention`/`sliding_attention` sub-dicts, no top-level
+`rope_type`). The recipe adds only the top-level key; the nested structure
+stays. That is exactly what vLLM 0.13.0 consumes: `gemma3.py` picks
+`rope_parameters[layer_type]` when the layer type is a key (the v5 form)
+and falls back to the flat dict otherwise (the v4 form that `/merged`
+carries). Both forms are supported — no flattening needed.
+
+**The prepped dir must be bind-mounted into the hybrid service.** A host
+path in the service `command` is not visible inside the container; vLLM's
+`get_model_path` then treats it as a Hub repo id and dies with
+`HFValidationError: Repo id must be in the form 'repo_name'`. Mount it
+next to the adapter volume and point the model argument at the in-container
+path:
+
+```yaml
+    volumes:
+      - /home/hrms/projects/code/merged/translategemma-12b-it-base:/base:ro
+    command:
+      - "/base"
+```
 
 ## Step 1 — Bring up the hybrid (GPU host)
 
