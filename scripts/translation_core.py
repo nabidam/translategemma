@@ -594,17 +594,41 @@ def strip_image_tokens(text: str, images) -> str:
     return text.strip()
 
 
+# The model sometimes localizes a token's INSIDE while keeping the double
+# brackets and the number (measured 2026-09-18 on the live hybrid gateway,
+# en->fa, long document: "[[IMG:1]]" came back as "[[ تصویر : 1 ]]" —
+# "IMG" translated, spaces added around the colon). Digits may be
+# easternized elsewhere in the text, so normalize them when matching.
+_IMG_LOOSE_RE = re.compile(r"\[\[\s*([^\[\]]{0,32}?)\s*\]\]")
+_EASTERN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢۳۴۵۶۷۸۹", "01234567890123456789")
+
+
 def restore_images(text: str, images) -> str:
     """Put protected image tags back into the translated document.
 
-    A token the model dropped or altered is skipped — the image is lost
-    rather than misplaced.
+    Two passes: the exact token first, then a number-anchored loose pass
+    that recovers tokens the model localized (word translated, punctuation
+    spaced, digits easternized) — a double-bracket group is matched by the
+    first number inside it. A token the model dropped entirely is skipped —
+    the image is lost rather than misplaced.
     """
     if not text or not images:
         return text
     for img in images:
         text = text.replace(img["token"], img["tag"])
-    return text
+    by_number = {str(i + 1): img["tag"] for i, img in enumerate(images)}
+    if not by_number:
+        return text
+
+    def _loose(match):
+        digits = re.search(r"\d+", match.group(1).translate(_EASTERN_DIGITS))
+        if digits and digits.group(0) in by_number:
+            # pop: a number is restored at most once (the model may echo a
+            # token twice; the second occurrence stays literal).
+            return by_number.pop(digits.group(0))
+        return match.group(0)
+
+    return _IMG_LOOSE_RE.sub(_loose, text)
 
 
 # ------------------------------------------------------------ file text

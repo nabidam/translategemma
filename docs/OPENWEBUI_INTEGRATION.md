@@ -99,7 +99,7 @@ This v2.8.0 tool implementation includes:
 - **Structure-preserving chunking**: For inputs exceeding 250 characters or containing newlines, it automatically sets `split_sentences: True`. The gateway splits the document into **blocks** (paragraphs, headings, list/table lines) and keeps the original separators as data: a block that fits the token budget translates as a whole unit (also the best unit for MT quality), an over-budget block descends to lines (structural blocks) or `pysbd` sentences with their original gaps (prose), and a unit still over budget is hard-sliced at token boundaries. Code fences (```/~~~) and `$$` math blocks pass through **verbatim** — they never reach the model. Rejoining is exact (`translated unit + original separator`), so the output keeps the input's markdown structure instead of collapsing to one line.
 - **Smart language direction (v2.7.0)**: the source language is **auto-detected from the text by Unicode script** (Latin→`en`, Arabic→`fa`, Cyrillic→`ru`, CJK→`zh` — a character census where the dominant script wins, so a Persian document full of English technical terms is still Persian). Target resolution, in order: explicit argument > `/translate` command > **direction words in the user's message** (English or Persian: "to English", "into Persian", "به فارسی", "from English", "از فارسی", "English to Russian", "از انگلیسی به فارسی", `en->fa`) > the user's personal valves > **Persian** (the supported default for every source) > the `DEFAULT_TARGET_LANG` valve (only consulted when Persian is not active) > a **guide**. The deployed SFT-merged model obeys the target instruction **only from an English source**; from any other source it produces Persian only (any other target makes it echo the source language — verified 2026-09-17 against the live checkpoint). So the supported matrix is **en → any active language, ru/zh → fa only, fa → nothing to translate**, and a pair outside it (e.g. Persian→English, Russian→Chinese) gets an **unsupported-pair guide** instead of a silently wrong translation. All guides are localized (Persian message → Persian guide) and returned instead of guessing: Persian input (nothing to translate), an unsupported pair, undetectable source, source==target, or a language outside the `ACTIVE_LANGUAGES` valve (default `en,fa,ru,zh`) each get a short guide with the exact phrasings that work — including the bare follow-up: after a guide, the user answers with just "to Persian" / "به فارسی" and the tool re-resolves the same text from the file/history (a stateless two-step, no re-paste). A document body containing "to English" is never hijacked: only short instruction lines (or the whole message when it is short) are parsed for direction. Valve values saved before the auto-direction upgrade keep the old default pair (`en`, `fa`) — that exact pair, in the personal or the system valves, is read as "auto" so it can no longer pin every message to English→Persian; a valve saved with a language *name* ("Persian") is mapped to its code. If a direction still looks forced, open the chat's valve button and clear the personal source/target fields (blank = auto).
 - **Every active language pair (v2.8.0)**: hybrid serving (2026-09-18) routes en→fa to the SFT adapter and every other direction to the stock 12B base, which translates all active languages both ways — so the v2.7.0 capability matrix above is retired: every active `src≠tgt` pair now translates (Persian→English is a real translation now, no unsupported-pair guide), and the target default of Persian is a product default, not a model constraint. The v2.7.0 behaviour stands as the pre-2.8 description.
-- **Image preservation (v2.8.0)**: embedded images — markdown `![alt](url)` (any source, including base64 data URIs) and HTML `<img>` tags — are swapped for short placeholder tokens (`[[IMG:n]]`) before the gateway call, and the original tags are restored into the translated document at the same positions, so the translated markdown keeps its exact image references (e.g. OpenWebUI OCR output whose images are hosted URLs). A base64 payload still never reaches the MT model (the v2.2 token-count protection), but it is no longer discarded. Pre-2.8, images were stripped and only their (translated) alt text remained.
+- **Image preservation (v2.8.0)**: embedded images — markdown `![alt](url)` (any source, including base64 data URIs) and HTML `<img>` tags — are swapped for short placeholder tokens (`[[IMG:n]]`) before the gateway call, and the original tags are restored into the translated document at the same positions, so the translated markdown keeps its exact image references (e.g. OpenWebUI OCR output whose images are hosted URLs). A base64 payload still never reaches the MT model (the v2.2 token-count protection), but it is no longer discarded. Restoration is two-pass: the exact token first, then a number-anchored loose pass — the model sometimes localizes a token's inside while keeping the double brackets and the number (measured on the live gateway 2026-09-18, en→fa long document: `[[IMG:1]]` came back as `[[ تصویر : 1 ]]`), so the tag is recovered by its number (easternized digits normalized). A token the model drops entirely is lost, not misplaced. Pre-2.8, images were stripped and only their (translated) alt text remained.
 - **User & Global Valves**: `ACTIVE_LANGUAGES` (comma-separated active set), `DEFAULT_SOURCE_LANG` (blank = auto-detect; set to force), `DEFAULT_TARGET_LANG` (blank = Persian default; only consulted when Persian is not active — it then applies to every source, since all pairs are supported), plus per-user `source_lang`/`target_lang`. The pre-2.6 saved default pair (`en`, `fa`) is read as "auto" so existing deployments upgrade without forcing an English source on Persian text.
 - **Shared deterministic core (v2.5.0)**: resolution, sanitization, direction, the gateway call, and file delivery live in one canonical core (`scripts/translation_core.py`) shared with the section-2b pipe. Both deployables are **generated** by `scripts/build_deployables.py` (which also re-splices these doc blocks to stay byte-identical) — edit the core or a `*.front` file, never the generated `.py`.
 
@@ -719,17 +719,41 @@ def strip_image_tokens(text: str, images) -> str:
     return text.strip()
 
 
+# The model sometimes localizes a token's INSIDE while keeping the double
+# brackets and the number (measured 2026-09-18 on the live hybrid gateway,
+# en->fa, long document: "[[IMG:1]]" came back as "[[ تصویر : 1 ]]" —
+# "IMG" translated, spaces added around the colon). Digits may be
+# easternized elsewhere in the text, so normalize them when matching.
+_IMG_LOOSE_RE = re.compile(r"\[\[\s*([^\[\]]{0,32}?)\s*\]\]")
+_EASTERN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢۳۴۵۶۷۸۹", "01234567890123456789")
+
+
 def restore_images(text: str, images) -> str:
     """Put protected image tags back into the translated document.
 
-    A token the model dropped or altered is skipped — the image is lost
-    rather than misplaced.
+    Two passes: the exact token first, then a number-anchored loose pass
+    that recovers tokens the model localized (word translated, punctuation
+    spaced, digits easternized) — a double-bracket group is matched by the
+    first number inside it. A token the model dropped entirely is skipped —
+    the image is lost rather than misplaced.
     """
     if not text or not images:
         return text
     for img in images:
         text = text.replace(img["token"], img["tag"])
-    return text
+    by_number = {str(i + 1): img["tag"] for i, img in enumerate(images)}
+    if not by_number:
+        return text
+
+    def _loose(match):
+        digits = re.search(r"\d+", match.group(1).translate(_EASTERN_DIGITS))
+        if digits and digits.group(0) in by_number:
+            # pop: a number is restored at most once (the model may echo a
+            # token twice; the second occurrence stays literal).
+            return by_number.pop(digits.group(0))
+        return match.group(0)
+
+    return _IMG_LOOSE_RE.sub(_loose, text)
 
 
 # ------------------------------------------------------------ file text
@@ -2489,17 +2513,41 @@ def strip_image_tokens(text: str, images) -> str:
     return text.strip()
 
 
+# The model sometimes localizes a token's INSIDE while keeping the double
+# brackets and the number (measured 2026-09-18 on the live hybrid gateway,
+# en->fa, long document: "[[IMG:1]]" came back as "[[ تصویر : 1 ]]" —
+# "IMG" translated, spaces added around the colon). Digits may be
+# easternized elsewhere in the text, so normalize them when matching.
+_IMG_LOOSE_RE = re.compile(r"\[\[\s*([^\[\]]{0,32}?)\s*\]\]")
+_EASTERN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢۳۴۵۶۷۸۹", "01234567890123456789")
+
+
 def restore_images(text: str, images) -> str:
     """Put protected image tags back into the translated document.
 
-    A token the model dropped or altered is skipped — the image is lost
-    rather than misplaced.
+    Two passes: the exact token first, then a number-anchored loose pass
+    that recovers tokens the model localized (word translated, punctuation
+    spaced, digits easternized) — a double-bracket group is matched by the
+    first number inside it. A token the model dropped entirely is skipped —
+    the image is lost rather than misplaced.
     """
     if not text or not images:
         return text
     for img in images:
         text = text.replace(img["token"], img["tag"])
-    return text
+    by_number = {str(i + 1): img["tag"] for i, img in enumerate(images)}
+    if not by_number:
+        return text
+
+    def _loose(match):
+        digits = re.search(r"\d+", match.group(1).translate(_EASTERN_DIGITS))
+        if digits and digits.group(0) in by_number:
+            # pop: a number is restored at most once (the model may echo a
+            # token twice; the second occurrence stays literal).
+            return by_number.pop(digits.group(0))
+        return match.group(0)
+
+    return _IMG_LOOSE_RE.sub(_loose, text)
 
 
 # ------------------------------------------------------------ file text

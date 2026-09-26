@@ -129,6 +129,30 @@ class TestSanitize:
         # The model dropped the token: the image is lost, not misplaced.
         assert core.restore_images("a b", images) == "a b"
 
+    def test_restore_recovers_localized_token(self, core):
+        # Measured on the live gateway (2026-09-18, en->fa, long doc): the
+        # model translated the token's word and spaced the colon while
+        # keeping the brackets and the number — restored by number.
+        out, images = core.sanitize_document(
+            "a ![image](http://192.168.100.10:7072/images/15_p1_img0.png) b"
+        )
+        translated = "الف [[ تصویر : 1 ]] ب"
+        assert core.restore_images(translated, images) == (
+            "الف ![image](http://192.168.100.10:7072/images/15_p1_img0.png) ب"
+        )
+
+    def test_restore_easternized_digit(self, core):
+        out, images = core.sanitize_document("a ![i](http://x/1.png) b")
+        assert core.restore_images("الف [[ ۱ ]] ب", images) == "الف ![i](http://x/1.png) ب"
+
+    def test_restore_multiple_images_each_at_most_once(self, core):
+        out, images = core.sanitize_document("![a](http://x/1.png) mid ![b](http://x/2.png)")
+        # Both localized; the first is echoed — the echo stays literal.
+        translated = "[[ تصویر : 1 ]] [[ تصویر : 1 ]] [[ تصویر : 2 ]]"
+        assert core.restore_images(translated, images) == (
+            "![a](http://x/1.png) [[ تصویر : 1 ]] ![b](http://x/2.png)"
+        )
+
     def test_strip_image_tokens(self, core):
         out, images = core.sanitize_document("متن ![i](http://x/y.png) متن")
         plain = core.strip_image_tokens(out, images)

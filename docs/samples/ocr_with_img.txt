@@ -1,0 +1,117 @@
+# 15.pdf
+
+## Page 1
+
+# A COMPARING LLM TRAINING OBJECTIVES FOR MACHINE TRANSLATION
+
+We evaluate three potential training objectives for decoder-only LLM in machine translation.
+
+**Causal Language Modeling (CLM)** We first consider a standard language modeling loss that predicts the next token based on all prior tokens.
+
+**Prefix Language Modeling (Prefix LM)** For decoder-only models, a prefix can be defined with a non-causal attention mask. Analogous to standard language modeling, the model predicts each token outside the prefix based on previous tokens. In the context of machine translation, the provided prompt serves as the prefix, as depicted in Figure 2.
+
+**Mixture-of-Denoisers (MoD)** The UL2 model (Tay et al., 2022a) introduces a unified approach to masking methods, utilizing a mixture-of-denoisers (MoD) strategy, which has also been implemented in the fine-tuning of PaLM (Tay et al., 2022b). This strategy is grounded in three objectives:
+
+* Regular Denoising: In this approach, noise is sampled in spans and replaced with sentinel tokens, aligning with the standard span corruption technique delineated in Raffel et al. (2020). The parameters set for this objective include a mean of 3 and a corruption rate of 15
+* Extreme Denoising: This method amplifies the noise to a comparatively 'extreme' level, characterized by a mean length of 32 and a corruption rate reaching up to 25
+* Sequential Denoising: This is known as the Prefix LM objective previously mentioned.
+
+In our training process, we allocate a 25% probability each for both regular and extreme denoising, and a 50% probability for sequential denoising.
+
+We employ the MPT-7B as our backbone model. Our investigation considers four distinct training data sizes: 0 (zero-shot), 100K, 1M, and 5M, with translation directed from Russian to English. We use the parallel dataset previously described in Section 3.1. For each data size, the MPT-7B is fine-tuned using the corresponding training objective, noting that all trainings utilize full-weight fine-tuning.
+
+The results of the comparison between training objectives can be viewed in Figure 6. Although three objectives end up with similar performance under 5M training data, both prefix LM and MoD markedly lag behind CLM under limited parallel data (100K or 1M). Surprisingly, with 100K, models fine-tuned using prefix LM and MoD even underperform their zero-shot performance. Conversely, CLM demonstrates a healthy improvement as the amount of parallel data increases. Consequently, we adopt CLM as our primary training objective for machine translation.
+
+![image](http://192.168.100.10:7072/images/15_p1_img0.png)
+
+Figure 6: The comparison of translation performance across various training objectives and parallel data sizes is depicted. or datasets of 100K and 1M, both prefix LM and MoD lag behind CLM and even undeperform the zero-shot performance. Notably, only CLM demonstrates a healthy improvement as the volume of training data increases.
+
+---
+
+# 15.pdf
+
+## Page 1
+
+# A COMPARING LLM TRAINING OBJECTIVES FOR MACHINE TRANSLATION
+
+We evaluate three potential training objectives for decoder-only LLM in machine translation.
+
+**Causal Language Modeling (CLM)** We first consider a standard language modeling loss that predicts the next token based on all prior tokens.
+
+**Prefix Language Modeling (Prefix LM)** For decoder-only models, a prefix can be defined with a non-causal attention mask. Analogous to standard language modeling, the model predicts each token outside the prefix based on previous tokens. In the context of machine translation, the provided prompt serves as the prefix, as depicted in Figure 2.
+
+**Mixture-of-Denoisers (MoD)** The UL2 model (Tay et al., 2022a) introduces a unified approach to masking methods, utilizing a mixture-of-denoisers (MoD) strategy, which has also been implemented in the fine-tuning of PaLM (Tay et al., 2022b). This strategy is grounded in three objectives:
+
+* Regular Denoising: In this approach, noise is sampled in spans and replaced with sentinel tokens, aligning with the standard span corruption technique delineated in Raffel et al. (2020). The parameters set for this objective include a mean of 3 and a corruption rate of 15
+* Extreme Denoising: This method amplifies the noise to a comparatively 'extreme' level, characterized by a mean length of 32 and a corruption rate reaching up to 25
+* Sequential Denoising: This is known as the Prefix LM objective previously mentioned.
+
+In our training process, we allocate a 25% probability each for both regular and extreme denoising, and a 50% probability for sequential denoising.
+
+We employ the MPT-7B as our backbone model. Our investigation considers four distinct training data sizes: 0 (zero-shot), 100K, 1M, and 5M, with translation directed from Russian to English. We use the parallel dataset previously described in Section 3.1. For each data size, the MPT-7B is fine-tuned using the corresponding training objective, noting that all trainings utilize full-weight fine-tuning.
+
+The results of the comparison between training objectives can be viewed in Figure 6. Although three objectives end up with similar performance under 5M training data, both prefix LM and MoD markedly lag behind CLM under limited parallel data (100K or 1M). Surprisingly, with 100K, models fine-tuned using prefix LM and MoD even underperform their zero-shot performance. Conversely, CLM demonstrates a healthy improvement as the amount of parallel data increases. Consequently, we adopt CLM as our primary training objective for machine translation.
+
+![image](http://192.168.100.10:7072/images/15_p1_img0.png)
+
+Figure 6: The comparison of translation performance across various training objectives and parallel data sizes is depicted. or datasets of 100K and 1M, both prefix LM and MoD lag behind CLM and even undeperform the zero-shot performance. Notably, only CLM demonstrates a healthy improvement as the volume of training data increases.
+
+---
+
+# 15.pdf
+
+## Page 1
+
+# A COMPARING LLM TRAINING OBJECTIVES FOR MACHINE TRANSLATION
+
+We evaluate three potential training objectives for decoder-only LLM in machine translation.
+
+**Causal Language Modeling (CLM)** We first consider a standard language modeling loss that predicts the next token based on all prior tokens.
+
+**Prefix Language Modeling (Prefix LM)** For decoder-only models, a prefix can be defined with a non-causal attention mask. Analogous to standard language modeling, the model predicts each token outside the prefix based on previous tokens. In the context of machine translation, the provided prompt serves as the prefix, as depicted in Figure 2.
+
+**Mixture-of-Denoisers (MoD)** The UL2 model (Tay et al., 2022a) introduces a unified approach to masking methods, utilizing a mixture-of-denoisers (MoD) strategy, which has also been implemented in the fine-tuning of PaLM (Tay et al., 2022b). This strategy is grounded in three objectives:
+
+* Regular Denoising: In this approach, noise is sampled in spans and replaced with sentinel tokens, aligning with the standard span corruption technique delineated in Raffel et al. (2020). The parameters set for this objective include a mean of 3 and a corruption rate of 15
+* Extreme Denoising: This method amplifies the noise to a comparatively 'extreme' level, characterized by a mean length of 32 and a corruption rate reaching up to 25
+* Sequential Denoising: This is known as the Prefix LM objective previously mentioned.
+
+In our training process, we allocate a 25% probability each for both regular and extreme denoising, and a 50% probability for sequential denoising.
+
+We employ the MPT-7B as our backbone model. Our investigation considers four distinct training data sizes: 0 (zero-shot), 100K, 1M, and 5M, with translation directed from Russian to English. We use the parallel dataset previously described in Section 3.1. For each data size, the MPT-7B is fine-tuned using the corresponding training objective, noting that all trainings utilize full-weight fine-tuning.
+
+The results of the comparison between training objectives can be viewed in Figure 6. Although three objectives end up with similar performance under 5M training data, both prefix LM and MoD markedly lag behind CLM under limited parallel data (100K or 1M). Surprisingly, with 100K, models fine-tuned using prefix LM and MoD even underperform their zero-shot performance. Conversely, CLM demonstrates a healthy improvement as the amount of parallel data increases. Consequently, we adopt CLM as our primary training objective for machine translation.
+
+![image](http://192.168.100.10:7072/images/15_p1_img0.png)
+
+Figure 6: The comparison of translation performance across various training objectives and parallel data sizes is depicted. or datasets of 100K and 1M, both prefix LM and MoD lag behind CLM and even underperform the zero-shot performance. Notably, only CLM demonstrates a healthy improvement as the volume of training data increases.
+
+---
+
+# 15.pdf
+
+## Page 1
+
+# A COMPARING LLM TRAINING OBJECTIVES FOR MACHINE TRANSLATION
+
+We evaluate three potential training objectives for decoder-only LLM in machine translation.
+
+**Causal Language Modeling (CLM)** We first consider a standard language modeling loss that predicts the next token based on all prior tokens.
+
+**Prefix Language Modeling (Prefix LM)** For decoder-only models, a prefix can be defined with a non-causal attention mask. Analogous to standard language modeling, the model predicts each token outside the prefix based on previous tokens. In the context of machine translation, the provided prompt serves as the prefix, as depicted in Figure 2.
+
+**Mixture-of-Denoisers (MoD)** The UL2 model (Tay et al., 2022a) introduces a unified approach to masking methods, utilizing a mixture-of-denoisers (MoD) strategy, which has also been implemented in the fine-tuning of PaLM (Tay et al., 2022b). This strategy is grounded in three objectives:
+
+* Regular Denoising: In this approach, noise is sampled in spans and replaced with sentinel tokens, aligning with the standard span corruption technique delineated in Raffel et al. (2020). The parameters set for this objective include a mean of 3 and a corruption rate of 15
+* Extreme Denoising: This method amplifies the noise to a comparatively 'extreme' level, characterized by a mean length of 32 and a corruption rate reaching up to 25
+* Sequential Denoising: This is known as the Prefix LM objective previously mentioned.
+
+In our training process, we allocate a 25% probability each for both regular and extreme denoising, and a 50% probability for sequential denoising.
+
+We employ the MPT-7B as our backbone model. Our investigation considers four distinct training data sizes: 0 (zero-shot), 100K, 1M, and 5M, with translation directed from Russian to English. We use the parallel dataset previously described in Section 3.1. For each data size, the MPT-7B is fine-tuned using the corresponding training objective, noting that all trainings utilize full-weight fine-tuning.
+
+The results of the comparison between training objectives can be viewed in Figure 6. Although three objectives end up with similar performance under 5M training data, both prefix LM and MoD markedly lag behind CLM under limited parallel data (100K or 1M). Surprisingly, with 100K, models fine-tuned using prefix LM and MoD even underperform their zero-shot performance. Conversely, CLM demonstrates a healthy improvement as the amount of parallel data increases. Consequently, we adopt CLM as our primary training objective for machine translation.
+
+![image](http://192.168.100.10:7072/images/15_p1_img0.png)
+
+Figure 6: The comparison of translation performance across various training objectives and parallel data sizes is depicted. or datasets of 100K and 1M, both prefix LM and MoD lag behind CLM and even undeperform the zero-shot performance. Notably, only CLM demonstrates a healthy improvement as the volume of training data increases.

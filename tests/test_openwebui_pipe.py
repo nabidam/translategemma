@@ -742,6 +742,29 @@ class TestImageProtection:
             "و اینجا تمام می‌شود."
         )
 
+    def test_localized_token_restored_in_reply(self, monkeypatch):
+        # The live model localizes the token's inside (measured 2026-09-18):
+        # "[[IMG:1]]" came back as "[[ تصویر : 1 ]]". The number-anchored
+        # restore still puts the exact tag back.
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(
+            module,
+            calls,
+            translation="گزارش اینجا شروع می‌شود. [[ تصویر : 1 ]] و اینجا تمام می‌شود.",
+        )
+        doc = (
+            "The report starts here.\n"
+            "![image](http://192.168.100.10:7072/images/someimage.png)\n"
+            "And it ends here."
+        )
+        out = _run_pipe(module, body={"messages": [user_msg(doc)], "stream": False})
+        assert out == (
+            "گزارش اینجا شروع می‌شود. "
+            "![image](http://192.168.100.10:7072/images/someimage.png) "
+            "و اینجا تمام می‌شود."
+        )
+
     def test_base64_image_not_sent_to_model(self, monkeypatch):
         module = _load_pipe(monkeypatch)
         calls = []
