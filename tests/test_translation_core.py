@@ -97,7 +97,7 @@ class TestSanitize:
             "tag": "![image](http://192.168.100.10:7072/images/someimage.png)",
         }
         # The model translates the prose and passes the token through.
-        translated = core.restore_images("متن قبل ترجمه [[IMG:1]] متن بعد ترجمه", images)
+        translated = core.restore_protected("متن قبل ترجمه [[IMG:1]] متن بعد ترجمه", images)
         assert translated == (
             "متن قبل ترجمه ![image](http://192.168.100.10:7072/images/someimage.png) "
             "متن بعد ترجمه"
@@ -113,7 +113,7 @@ class TestSanitize:
         # no more loose translated alt text).
         assert "diagram" not in out
         assert len(images) == 1
-        translated = core.restore_images("Intro text [[IMG:1]] Outro", images)
+        translated = core.restore_protected("Intro text [[IMG:1]] Outro", images)
         assert "![diagram](data:image/png;base64,iVBORw0KGgoAAAANS)" in translated
 
     def test_img_html_tag_protected(self, core):
@@ -121,13 +121,13 @@ class TestSanitize:
         out, images = core.sanitize_document(t)
         assert "x.local" not in out
         assert out == "Before [[IMG:1]] after"
-        translated = core.restore_images("Before [[IMG:1]] after", images)
+        translated = core.restore_protected("Before [[IMG:1]] after", images)
         assert '<img src="http://x.local/a.png" alt="a" />' in translated
 
     def test_restore_skips_dropped_tokens(self, core):
         out, images = core.sanitize_document("a ![i](http://x/y.png) b")
         # The model dropped the token: the image is lost, not misplaced.
-        assert core.restore_images("a b", images) == "a b"
+        assert core.restore_protected("a b", images) == "a b"
 
     def test_restore_recovers_localized_token(self, core):
         # Measured on the live gateway (2026-09-18, en->fa, long doc): the
@@ -137,28 +137,28 @@ class TestSanitize:
             "a ![image](http://192.168.100.10:7072/images/15_p1_img0.png) b"
         )
         translated = "الف [[ تصویر : 1 ]] ب"
-        assert core.restore_images(translated, images) == (
+        assert core.restore_protected(translated, images) == (
             "الف ![image](http://192.168.100.10:7072/images/15_p1_img0.png) ب"
         )
 
     def test_restore_easternized_digit(self, core):
         out, images = core.sanitize_document("a ![i](http://x/1.png) b")
-        assert core.restore_images("الف [[ ۱ ]] ب", images) == "الف ![i](http://x/1.png) ب"
+        assert core.restore_protected("الف [[ ۱ ]] ب", images) == "الف ![i](http://x/1.png) ب"
 
     def test_restore_multiple_images_each_at_most_once(self, core):
         out, images = core.sanitize_document("![a](http://x/1.png) mid ![b](http://x/2.png)")
         # Both localized; the first is echoed — the echo stays literal.
         translated = "[[ تصویر : 1 ]] [[ تصویر : 1 ]] [[ تصویر : 2 ]]"
-        assert core.restore_images(translated, images) == (
+        assert core.restore_protected(translated, images) == (
             "![a](http://x/1.png) [[ تصویر : 1 ]] ![b](http://x/2.png)"
         )
 
-    def test_strip_image_tokens(self, core):
+    def test_strip_protected_tokens(self, core):
         out, images = core.sanitize_document("متن ![i](http://x/y.png) متن")
-        plain = core.strip_image_tokens(out, images)
+        plain = core.strip_protected_tokens(out, images)
         assert "[[IMG" not in plain
         assert "متن" in plain
-        assert core.strip_image_tokens("", images) == ""
+        assert core.strip_protected_tokens("", images) == ""
 
     def test_raw_base64_still_stripped(self, core):
         # A bare base64 payload that is NOT an image tag is still dropped.
@@ -178,7 +178,67 @@ class TestSanitize:
         # translatable part is empty (the "no translatable text" case).
         out, images = core.sanitize_document("![](data:image/png;base64,AAAA)")
         assert out == "[[IMG:1]]"
-        assert core.strip_image_tokens(out, images) == ""
+        assert core.strip_protected_tokens(out, images) == ""
+
+    def test_markdown_table_protected_and_restored(self, core):
+        t = (
+            "Intro line.\n\n"
+            "| Model | BLEU |\n"
+            "| --- | --- |\n"
+            "| ByteNet [18] | 23.75 |\n"
+            "| Transformer (big) | **28.4** |\n\n"
+            "Outro line."
+        )
+        table = (
+            "| Model | BLEU |\n"
+            "| --- | --- |\n"
+            "| ByteNet [18] | 23.75 |\n"
+            "| Transformer (big) | **28.4** |"
+        )
+        out, protected = core.sanitize_document(t)
+        assert out == "Intro line.\n\n[[TBL:1]]\n\nOutro line."
+        assert protected[0]["tag"] == table
+        assert core.restore_protected("مقدمه\n[[TBL:1]]\nپایان", protected) == (
+            "مقدمه\n" + table + "\nپایان"
+        )
+
+    def test_table_localized_token_restored_by_number(self, core):
+        table = "| a | b |\n| --- | --- |\n| 1 | 2 |"
+        out, protected = core.sanitize_document(table)
+        assert out == "[[TBL:1]]"
+        # The model localizes the token the same way it does for images.
+        assert core.restore_protected("[[ جدول : 1 ]]", protected) == table
+
+    def test_table_in_code_fence_not_protected(self, core):
+        t = "```bash\n| a | b |\n| --- | --- |\n```\nEnd"
+        out, protected = core.sanitize_document(t)
+        assert protected == []
+        assert out == t
+
+    def test_single_pipe_line_not_a_table(self, core):
+        out, protected = core.sanitize_document("| a | b |")
+        assert protected == []
+        assert out == "| a | b |"
+
+    def test_image_and_table_share_numbering(self, core):
+        t = "![i](http://x/1.png)\n\n| a | b |\n| --- | --- |\n| 1 | 2 |"
+        table = "| a | b |\n| --- | --- |\n| 1 | 2 |"
+        out, protected = core.sanitize_document(t)
+        # Tables are protected before images: the number space is shared,
+        # so the loose restore pass stays unambiguous across kinds.
+        assert out == "[[IMG:2]]\n\n[[TBL:1]]"
+        localized = "[[ جدول : 1 ]] and [[ تصویر : 2 ]]"
+        assert core.restore_protected(localized, protected) == (
+            table + " and ![i](http://x/1.png)"
+        )
+
+    def test_html_table_protected(self, core):
+        t = "x <table><tr><td>cell</td></tr></table> y"
+        table = "<table><tr><td>cell</td></tr></table>"
+        out, protected = core.sanitize_document(t)
+        assert out == "x [[TBL:1]] y"
+        assert core.restore_protected("x [[TBL:1]] y", protected) == t
+        assert protected[0]["tag"] == table
 
 
 class TestResolveFromMessages:

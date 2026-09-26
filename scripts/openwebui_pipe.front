@@ -137,22 +137,24 @@ class Pipe:
             include_assistant_history=False, directive=directive,
         )
         file_names = info["file_names"]
-        # Images (markdown / <img>) are protected as placeholder tokens
-        # the translator passes through; they are restored into the
-        # translation afterwards. Everything else non-translatable is
-        # stripped before the gateway call.
+        # Images (markdown / <img>) and tables (markdown rows / <table>)
+        # are protected as placeholder tokens the translator passes
+        # through; they are restored into the translation afterwards
+        # (the model flattens tables and translates image alt text).
+        # Everything else non-translatable is stripped before the
+        # gateway call.
         raw = info["text"]
-        resolved, images = sanitize_document(raw)
-        plain = strip_image_tokens(resolved, images)
+        resolved, protected = sanitize_document(raw)
+        plain = strip_protected_tokens(resolved, protected)
 
         # Direction: command > inline directive > user valves > auto
         # (source detected; target defaults to Persian — the product
         # default; every active pair is supported) > system fallback >
         # a localized guide when the user must decide or a language is
-        # not active. Resolved on `plain or ""` (image tokens blanked)
-        # so a bare language message ("to German") gets the
+        # not active. Resolved on `plain or ""` (image/table tokens
+        # blanked) so a bare language message ("to German") gets the
         # inactive-language guide even when there is no text yet, and
-        # image URLs do not pollute the script census.
+        # image URLs / table cells do not pollute the script census.
         direction = resolve_direction(
             plain or "",
             info["cmd_src"] or (directive[0] if directive else None),
@@ -221,9 +223,9 @@ class Pipe:
             result = await asyncio.to_thread(client.translate, resolved, src, tgt, split)
         except Exception as error:
             result = f"Translation connection error: {str(error)}"
-        # Put the protected image tags back where the model kept the
-        # placeholder tokens (before the file attachment and the reply).
-        result = restore_images(result, images)
+        # Put the protected image/table units back where the model kept
+        # the placeholder tokens (before the file attachment and the reply).
+        result = restore_protected(result, protected)
 
         if __event_emitter__:
             await __event_emitter__(

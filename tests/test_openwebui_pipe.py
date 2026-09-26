@@ -707,11 +707,12 @@ class TestDelivery:
         assert entry["file"]["data"]["content"] == "TRANSLATION_OUTPUT"
 
 
-class TestImageProtection:
-    """OCR markdown with hosted image URLs (the other OpenWebUI model's
-    output) must keep its exact image tags in the translated reply —
-    pre-2.8 the pipe replaced each tag with the (translated) alt text
-    ("image" -> "تصویر") and lost the URL."""
+class TestStructureProtection:
+    """OCR markdown with hosted image URLs and markdown tables (the other
+    OpenWebUI model's output) must keep its exact image tags and table
+    structure in the translated reply — pre-2.8 the pipe replaced each
+    image tag with the (translated) alt text ("image" -> "تصویر") and lost
+    the URL, and the MT model flattened tables into a run-on line."""
 
     def test_hosted_image_preserved_in_reply(self, monkeypatch):
         module = _load_pipe(monkeypatch)
@@ -790,3 +791,28 @@ class TestImageProtection:
         )
         assert calls == []
         assert "Nothing to translate" in out
+
+    def test_table_preserved_in_reply(self, monkeypatch):
+        # Measured on the user's OCR sample (2026-09-18): the MT model
+        # flattened the 5-column table into ONE run-on line and mangled
+        # "10^(20)" to "10 20". Tables are protected like images and
+        # restored verbatim (cell text stays in the source language).
+        module = _load_pipe(monkeypatch)
+        calls = []
+        table = (
+            "| Model | BLEU / EN-DE | BLEU / EN-FR |\n"
+            "| --- | --- | --- |\n"
+            "| ByteNet [18] | 23.75 |  |\n"
+            "| Transformer (big) | **28.4** | **41.8** |"
+        )
+        _make_capturing_backend(
+            module,
+            calls,
+            translation="جدول ۲.\n\n[[ جدول : 1 ]]\n\nپاراگراف بعد.",
+        )
+        doc = "Table 2 caption.\n\n" + table + "\n\nNext paragraph."
+        out = _run_pipe(module, body={"messages": [user_msg(doc)], "stream": False})
+        sent = calls[0]["text"]
+        assert "ByteNet" not in sent
+        assert "[[TBL:1]]" in sent
+        assert out == "جدول ۲.\n\n" + table + "\n\nپاراگراف بعد."

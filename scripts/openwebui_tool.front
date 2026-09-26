@@ -162,21 +162,23 @@ class Tools:
         raw = info["text"]
 
         # OCR markdown and scraped pages carry non-translatable payloads
-        # (base64 image data, HTML). Images are protected as placeholder
-        # tokens (restored into the translation afterwards); raw payloads
-        # are stripped, so the model never sees them (translating them
-        # produces garbage and inflates the token count until the relay
-        # back through the base model overflows its context window).
-        resolved, images = sanitize_document(raw)
-        plain = strip_image_tokens(resolved, images)
+        # (base64 image data, HTML). Images and tables are protected as
+        # placeholder tokens (restored into the translation afterwards —
+        # the model flattens tables and translates image alt text); raw
+        # payloads are stripped, so the model never sees them (translating
+        # them produces garbage and inflates the token count until the
+        # relay back through the base model overflows its context window).
+        resolved, protected = sanitize_document(raw)
+        plain = strip_protected_tokens(resolved, protected)
 
         # Direction: explicit args > /translate command > inline directive >
         # user valves > auto (source detected; target defaults to Persian —
         # the product default; every active pair is supported)
         # > system fallback > a localized guide. Resolved on `plain or ""`
-        # (the text with image tokens blanked) so a bare language message
-        # ("to German") gets the inactive-language guide even when there is
-        # no text yet, and image URLs do not pollute the script census.
+        # (the text with image/table tokens blanked) so a bare language
+        # message ("to German") gets the inactive-language guide even when
+        # there is no text yet, and image URLs / table cells do not
+        # pollute the script census.
         direction = resolve_direction(
             plain or "",
             source_lang,
@@ -198,10 +200,11 @@ class Tools:
                     "File → Default Upload Mode) so the full text is available."
                 )
             if resolved and raw.strip():
-                # Only images/markup left after protection: nothing to send.
+                # Only images/tables/markup left after protection: nothing to send.
                 return (
                     "Error: The content contains no translatable text (only images, "
-                    "binary data, or markup). Nothing was sent to the translator."
+                    "tables, binary data, or markup). Nothing was sent to the "
+                    "translator."
                 )
             if direction["status"] == "inactive_lang":
                 return guide_text(
@@ -248,9 +251,9 @@ class Tools:
                 timeout_seconds=self.valves.TIMEOUT_SECONDS,
             )
             result = client.translate(resolved, src, tgt, split_sentences)
-            # Put the protected image tags back where the model kept the
-            # placeholder tokens (before file storage and the relay).
-            result = restore_images(result, images)
+            # Put the protected image/table units back where the model kept
+            # the placeholder tokens (before file storage and the relay).
+            result = restore_protected(result, protected)
 
             if __event_emitter__:
                 await __event_emitter__(

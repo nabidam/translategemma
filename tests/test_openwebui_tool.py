@@ -725,10 +725,10 @@ class TestLanguages:
 
 
 class TestSanitization:
-    """OCR markdown carries base64 image payloads and HTML. Images are
-    protected as placeholder tokens (never sent to the MT model, restored
-    into the translation afterwards); everything else non-translatable is
-    stripped before the gateway call."""
+    """OCR markdown carries base64 image payloads, tables, and HTML.
+    Images and tables are protected as placeholder tokens (never sent to
+    the MT model, restored into the translation afterwards); everything
+    else non-translatable is stripped before the gateway call."""
 
     def test_base64_data_uri_protected_not_sent_to_model(self, monkeypatch):
         module = _load_tool(monkeypatch)
@@ -814,6 +814,47 @@ class TestSanitization:
         assert "iVBORw0KGgo" not in sent
         assert "[[IMG:1]]" in sent
         assert out == f"![Figure 1: The plot](data:image/png;base64,{blob}) and the caption continues."
+
+    def test_table_preserved_in_output(self, monkeypatch):
+        # Measured: the MT model flattens a markdown table into a run-on
+        # line ("10^(20)" -> "10 20"). Tables are protected like images
+        # and restored verbatim (cell text stays in the source language).
+        module = _load_tool(monkeypatch)
+        calls = []
+        table = (
+            "| Model | BLEU |\n"
+            "| --- | --- |\n"
+            "| ByteNet [18] | 23.75 |\n"
+            "| Transformer (big) | **28.4** |"
+        )
+        _make_capturing_backend(
+            module,
+            calls,
+            translation="جدول ۲.\n\n[[ جدول : 1 ]]\n\nپاراگراف بعد.",
+        )
+        out = _run(
+            module,
+            text="Table 2 caption.\n\n" + table + "\n\nNext paragraph.",
+            __messages__=[],
+            __files__=[],
+        )
+        sent = calls[0]["text"]
+        assert "ByteNet" not in sent
+        assert "[[TBL:1]]" in sent
+        assert out == "جدول ۲.\n\n" + table + "\n\nپاراگراف بعد."
+
+    def test_table_only_document_errors_without_gateway_call(self, monkeypatch):
+        module = _load_tool(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        out = _run(
+            module,
+            text="| a | b |\n| --- | --- |\n| 1 | 2 |",
+            __messages__=[],
+            __files__=[],
+        )
+        assert out.startswith("Error: The content contains no translatable text")
+        assert calls == []
 
 
 class TestLargeTranslationAttachment:

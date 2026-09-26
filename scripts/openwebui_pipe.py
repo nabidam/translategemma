@@ -51,10 +51,10 @@ __all__ = [
     "parse_direction",
     "resolve_direction",
     "resolve_source",
-    "restore_images",
+    "restore_protected",
     "sanitize_document",
     "store_translation_file",
-    "strip_image_tokens",
+    "strip_protected_tokens",
     "strip_wrappers",
     "translation_relay_indices",
     "upload_translation_file",
@@ -66,22 +66,35 @@ TEXT_LIKE_EXT = (
 )
 _MAX_RAW_READ_BYTES = 20 * 1024 * 1024
 
-# Image protection. Images embedded in a document (OCR markdown from
-# pymupdf4llm/docling, HTML <img>) must survive the translation in place:
-# the model would mangle the tag or "translate" the alt text, so each image
-# is swapped for a short placeholder token the translator passes through,
-# and the original tag is restored into the translated document afterwards
-# (restore_images). A base64 data-URI payload therefore never reaches the
-# model (sent raw it is "translated" into garbage and blows the token count
-# up until the relay overflows the base model's context) — but it is no
-# longer discarded either: it comes back in the output.
+# Structural protection. Images and tables embedded in a document (OCR
+# markdown from pymupdf4llm/docling, HTML <img> and <table>) must survive
+# the translation in place: the model would mangle an image tag (translate
+# the alt text) or flatten a table into a run-on line (measured 2026-09-18
+# on the live gateway: a 5-column markdown table came back as ONE line,
+# "10^(20)" mangled to "10 20"). Each unit is swapped for a short
+# placeholder token the translator passes through, and the original text is
+# restored into the translated document afterwards (restore_protected).
+# Tables come back verbatim — cell text stays in the source language, which
+# is conventional for scientific tables. A base64 data-URI payload in an
+# image therefore never reaches the model (sent raw it is "translated" into
+# garbage and blows the token count up until the relay overflows the base
+# model's context) — but it is no longer discarded either: it comes back in
+# the output.
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _HTML_IMG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
-# Non-translatable payloads that are NOT images: raw base64 blobs outside
-# an image tag, HTML comments, and the other HTML tags (their inner text
-# is translatable). The payload class is single-line on purpose: base64
-# and text share an alphabet, so allowing whitespace here makes a raw
-# blob swallow the following line of ordinary text. (A data URI wrapped
+# Markdown table: a run of >=2 lines that all start with | and whose first
+# two lines contain the |---| separator row. Runs inside code fences are
+# code, not tables. HTML <table> blocks are protected whole (the tag
+# stripping below would otherwise keep the cell text and lose the layout).
+_HTML_TABLE_RE = re.compile(r"<table\b.*?</table>", re.IGNORECASE | re.DOTALL)
+_TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|(?:\s*:?-+:?\s*\|)+\s*$")
+_TABLE_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+# Non-translatable payloads that are NOT protected units: raw base64 blobs
+# outside an image tag, HTML comments, and the other HTML tags (their inner
+# text is translatable). The payload class is single-line on purpose:
+# base64 and text share an alphabet, so allowing whitespace here makes a
+# raw blob swallow the following line of ordinary text. (A data URI wrapped
 # across lines inside a markdown image tag is protected by _MD_IMAGE_RE
 # before this regex ever runs.)
 _DATA_URI_RE = re.compile(r"data:[A-Za-z0-9/+.=-]+;base64,[A-Za-z0-9+/=]+")
@@ -552,53 +565,105 @@ async def resolve_source(
 # --------------------------------------------------------------- sanitise
 
 
+def _protect_block(text: str, kind: str, protected: list) -> str:
+    """Swap one matched unit (an image tag or a table block) for its
+    placeholder token. ``protected`` is the shared, document-ordered list
+    of ``{"token", "tag"}`` dicts that the restore pass reads; the kind
+    (IMG/TBL) is only carried by the token label."""
+    token = f"[[{kind}:{len(protected) + 1}]]"
+    protected.append({"token": token, "tag": text})
+    return token
+
+
+def _protect_tables(text: str, protected: list) -> str:
+    """Swap markdown table blocks for ``[[TBL:n]]`` tokens, fence-aware.
+
+    A table is a run of >=2 lines that all start with ``|`` and whose first
+    two lines contain the ``|---|`` separator row. Runs inside code fences
+    are code, not tables, and are left alone.
+    """
+    lines = text.split("\n")
+    out: list[str] = []
+    in_fence = False
+    fence = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        fence_match = _TABLE_FENCE_RE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if in_fence:
+                if marker == fence:
+                    in_fence = False
+                    fence = ""
+            else:
+                in_fence = True
+                fence = marker
+            out.append(line)
+            i += 1
+            continue
+        if not in_fence and _TABLE_ROW_RE.match(line):
+            j = i + 1
+            while j < len(lines) and _TABLE_ROW_RE.match(lines[j]):
+                j += 1
+            block = lines[i:j]
+            if len(block) >= 2 and any(_TABLE_SEP_RE.match(row) for row in block[:2]):
+                out.append(_protect_block("\n".join(block), "TBL", protected))
+                i = j
+                continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
 def sanitize_document(text: str) -> tuple:
     """Remove non-translatable artifacts from a document before translation.
 
-    Images (markdown ``![alt](src)`` with any src, and HTML ``<img>`` tags)
-    are protected, not removed: each is swapped for a short placeholder
-    token (``[[IMG:n]]``) that the MT model passes through, so the original
-    tag is restored into the translated document by restore_images. A
-    base64 data-URI payload therefore never reaches the model (sent raw it
-    is "translated" into garbage and blows the token count up until the
-    relay overflows the base model's context) — and it is no longer
-    discarded either. Everything else non-translatable (raw base64 outside
-    image tags, HTML comments, other HTML tags keeping their inner text) is
-    stripped as before. Collapses blank runs.
+    Structural units — images (markdown ``![alt](src)`` with any src, HTML
+    ``<img>`` tags) and tables (markdown ``|``-row blocks, HTML ``<table>``
+    blocks) — are protected, not removed: each is swapped for a short
+    placeholder token (``[[IMG:n]]`` / ``[[TBL:n]]``) that the MT model
+    passes through, so the original text is restored into the translated
+    document by restore_protected. A base64 data-URI payload in an image
+    therefore never reaches the model (sent raw it is "translated" into
+    garbage and blows the token count up until the relay overflows the base
+    model's context) — and it is no longer discarded either. Everything
+    else non-translatable (raw base64 outside image tags, HTML comments,
+    other HTML tags keeping their inner text) is stripped as before.
+    Collapses blank runs.
 
-    Returns ``(clean_text, images)`` where ``images`` is a list of
+    Returns ``(clean_text, protected)`` where ``protected`` is a list of
     ``{"token", "tag"}`` dicts in document order. ``clean_text`` may be
-    tokens only (input that was only images/binary) — use
-    strip_image_tokens for the "no translatable text" check.
+    tokens only (input that was only images/tables/binary) — use
+    strip_protected_tokens for the "no translatable text" check.
     """
     if not text:
         return "", []
-    images = []
-
-    def _protect(match):
-        token = f"[[IMG:{len(images) + 1}]]"
-        images.append({"token": token, "tag": match.group(0)})
-        return token
-
-    text = _MD_IMAGE_RE.sub(_protect, text)
-    text = _HTML_IMG_RE.sub(_protect, text)
+    protected: list = []
+    # Tables first: an image inside a table cell is protected with the
+    # table, not as a standalone token.
+    text = _HTML_TABLE_RE.sub(lambda m: _protect_block(m.group(0), "TBL", protected), text)
+    text = _protect_tables(text, protected)
+    text = _MD_IMAGE_RE.sub(lambda m: _protect_block(m.group(0), "IMG", protected), text)
+    text = _HTML_IMG_RE.sub(lambda m: _protect_block(m.group(0), "IMG", protected), text)
     text = _DATA_URI_RE.sub(" ", text)
     text = _HTML_COMMENT_RE.sub(" ", text)
     text = _HTML_TAG_RE.sub(" ", text)
     text = _BLANK_RUN_RE.sub("\n\n", text)
     text = _SPACE_RUN_RE.sub(" ", text)
-    return text.strip(), images
+    return text.strip(), protected
 
 
-def strip_image_tokens(text: str, images) -> str:
-    """The translatable text of a sanitized document: image placeholders
-    blanked out. Used for the "no translatable text" check and for language
-    detection (image URLs and alt text must not pollute the script census).
+def strip_protected_tokens(text: str, protected) -> str:
+    """The translatable text of a sanitized document: image/table
+    placeholders blanked out. Used for the "no translatable text" check and
+    for language detection (image URLs, alt text, and table cell content
+    must not pollute the script census).
     """
     if not text:
         return ""
-    for img in images:
-        text = text.replace(img["token"], " ")
+    for item in protected:
+        text = text.replace(item["token"], " ")
     return text.strip()
 
 
@@ -607,24 +672,24 @@ def strip_image_tokens(text: str, images) -> str:
 # en->fa, long document: "[[IMG:1]]" came back as "[[ تصویر : 1 ]]" —
 # "IMG" translated, spaces added around the colon). Digits may be
 # easternized elsewhere in the text, so normalize them when matching.
-_IMG_LOOSE_RE = re.compile(r"\[\[\s*([^\[\]]{0,32}?)\s*\]\]")
+_PROTECTED_LOOSE_RE = re.compile(r"\[\[\s*([^\[\]]{0,32}?)\s*\]\]")
 _EASTERN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢۳۴۵۶۷۸۹", "01234567890123456789")
 
 
-def restore_images(text: str, images) -> str:
-    """Put protected image tags back into the translated document.
+def restore_protected(text: str, protected) -> str:
+    """Put protected image/table units back into the translated document.
 
     Two passes: the exact token first, then a number-anchored loose pass
     that recovers tokens the model localized (word translated, punctuation
     spaced, digits easternized) — a double-bracket group is matched by the
     first number inside it. A token the model dropped entirely is skipped —
-    the image is lost rather than misplaced.
+    the unit is lost rather than misplaced.
     """
-    if not text or not images:
+    if not text or not protected:
         return text
-    for img in images:
-        text = text.replace(img["token"], img["tag"])
-    by_number = {str(i + 1): img["tag"] for i, img in enumerate(images)}
+    for item in protected:
+        text = text.replace(item["token"], item["tag"])
+    by_number = {str(i + 1): item["tag"] for i, item in enumerate(protected)}
     if not by_number:
         return text
 
@@ -636,7 +701,7 @@ def restore_images(text: str, images) -> str:
             return by_number.pop(digits.group(0))
         return match.group(0)
 
-    return _IMG_LOOSE_RE.sub(_loose, text)
+    return _PROTECTED_LOOSE_RE.sub(_loose, text)
 
 
 # ------------------------------------------------------------ file text
@@ -1560,22 +1625,24 @@ class Pipe:
             include_assistant_history=False, directive=directive,
         )
         file_names = info["file_names"]
-        # Images (markdown / <img>) are protected as placeholder tokens
-        # the translator passes through; they are restored into the
-        # translation afterwards. Everything else non-translatable is
-        # stripped before the gateway call.
+        # Images (markdown / <img>) and tables (markdown rows / <table>)
+        # are protected as placeholder tokens the translator passes
+        # through; they are restored into the translation afterwards
+        # (the model flattens tables and translates image alt text).
+        # Everything else non-translatable is stripped before the
+        # gateway call.
         raw = info["text"]
-        resolved, images = sanitize_document(raw)
-        plain = strip_image_tokens(resolved, images)
+        resolved, protected = sanitize_document(raw)
+        plain = strip_protected_tokens(resolved, protected)
 
         # Direction: command > inline directive > user valves > auto
         # (source detected; target defaults to Persian — the product
         # default; every active pair is supported) > system fallback >
         # a localized guide when the user must decide or a language is
-        # not active. Resolved on `plain or ""` (image tokens blanked)
-        # so a bare language message ("to German") gets the
+        # not active. Resolved on `plain or ""` (image/table tokens
+        # blanked) so a bare language message ("to German") gets the
         # inactive-language guide even when there is no text yet, and
-        # image URLs do not pollute the script census.
+        # image URLs / table cells do not pollute the script census.
         direction = resolve_direction(
             plain or "",
             info["cmd_src"] or (directive[0] if directive else None),
@@ -1644,9 +1711,9 @@ class Pipe:
             result = await asyncio.to_thread(client.translate, resolved, src, tgt, split)
         except Exception as error:
             result = f"Translation connection error: {str(error)}"
-        # Put the protected image tags back where the model kept the
-        # placeholder tokens (before the file attachment and the reply).
-        result = restore_images(result, images)
+        # Put the protected image/table units back where the model kept
+        # the placeholder tokens (before the file attachment and the reply).
+        result = restore_protected(result, protected)
 
         if __event_emitter__:
             await __event_emitter__(
