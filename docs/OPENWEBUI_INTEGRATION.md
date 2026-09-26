@@ -52,7 +52,7 @@ Standard OpenWebUI chat endpoints pass only a flat string (`{"role": "user", "co
 │  │   never has to copy document text into the tool argument          │  │
 │  │ - Disambiguates multi-source chats: current message wins; a       │  │
 │  │   previous translation is never re-selected as a source           │  │
-│  │ - Strips non-translatable OCR artifacts (base64 images, HTML)     │  │
+│  │ - Images kept (placeholder tokens, restored); HTML stripped       │  │
 │  │ - Every result attaches to the chat as a file (downloadable)      │  │
 │  │ - Structure-preserving split: split_sentences=True (>250 chars)   │  │
 │  │ - Auto direction: source auto-detected; target defaults to fa     │  │
@@ -99,6 +99,7 @@ This v2.8.0 tool implementation includes:
 - **Structure-preserving chunking**: For inputs exceeding 250 characters or containing newlines, it automatically sets `split_sentences: True`. The gateway splits the document into **blocks** (paragraphs, headings, list/table lines) and keeps the original separators as data: a block that fits the token budget translates as a whole unit (also the best unit for MT quality), an over-budget block descends to lines (structural blocks) or `pysbd` sentences with their original gaps (prose), and a unit still over budget is hard-sliced at token boundaries. Code fences (```/~~~) and `$$` math blocks pass through **verbatim** — they never reach the model. Rejoining is exact (`translated unit + original separator`), so the output keeps the input's markdown structure instead of collapsing to one line.
 - **Smart language direction (v2.7.0)**: the source language is **auto-detected from the text by Unicode script** (Latin→`en`, Arabic→`fa`, Cyrillic→`ru`, CJK→`zh` — a character census where the dominant script wins, so a Persian document full of English technical terms is still Persian). Target resolution, in order: explicit argument > `/translate` command > **direction words in the user's message** (English or Persian: "to English", "into Persian", "به فارسی", "from English", "از فارسی", "English to Russian", "از انگلیسی به فارسی", `en->fa`) > the user's personal valves > **Persian** (the supported default for every source) > the `DEFAULT_TARGET_LANG` valve (only consulted when Persian is not active) > a **guide**. The deployed SFT-merged model obeys the target instruction **only from an English source**; from any other source it produces Persian only (any other target makes it echo the source language — verified 2026-09-17 against the live checkpoint). So the supported matrix is **en → any active language, ru/zh → fa only, fa → nothing to translate**, and a pair outside it (e.g. Persian→English, Russian→Chinese) gets an **unsupported-pair guide** instead of a silently wrong translation. All guides are localized (Persian message → Persian guide) and returned instead of guessing: Persian input (nothing to translate), an unsupported pair, undetectable source, source==target, or a language outside the `ACTIVE_LANGUAGES` valve (default `en,fa,ru,zh`) each get a short guide with the exact phrasings that work — including the bare follow-up: after a guide, the user answers with just "to Persian" / "به فارسی" and the tool re-resolves the same text from the file/history (a stateless two-step, no re-paste). A document body containing "to English" is never hijacked: only short instruction lines (or the whole message when it is short) are parsed for direction. Valve values saved before the auto-direction upgrade keep the old default pair (`en`, `fa`) — that exact pair, in the personal or the system valves, is read as "auto" so it can no longer pin every message to English→Persian; a valve saved with a language *name* ("Persian") is mapped to its code. If a direction still looks forced, open the chat's valve button and clear the personal source/target fields (blank = auto).
 - **Every active language pair (v2.8.0)**: hybrid serving (2026-09-18) routes en→fa to the SFT adapter and every other direction to the stock 12B base, which translates all active languages both ways — so the v2.7.0 capability matrix above is retired: every active `src≠tgt` pair now translates (Persian→English is a real translation now, no unsupported-pair guide), and the target default of Persian is a product default, not a model constraint. The v2.7.0 behaviour stands as the pre-2.8 description.
+- **Image preservation (v2.8.0)**: embedded images — markdown `![alt](url)` (any source, including base64 data URIs) and HTML `<img>` tags — are swapped for short placeholder tokens (`[[IMG:n]]`) before the gateway call, and the original tags are restored into the translated document at the same positions, so the translated markdown keeps its exact image references (e.g. OpenWebUI OCR output whose images are hosted URLs). A base64 payload still never reaches the MT model (the v2.2 token-count protection), but it is no longer discarded. Pre-2.8, images were stripped and only their (translated) alt text remained.
 - **User & Global Valves**: `ACTIVE_LANGUAGES` (comma-separated active set), `DEFAULT_SOURCE_LANG` (blank = auto-detect; set to force), `DEFAULT_TARGET_LANG` (blank = Persian default; only consulted when Persian is not active — it then applies to every source, since all pairs are supported), plus per-user `source_lang`/`target_lang`. The pre-2.6 saved default pair (`en`, `fa`) is read as "auto" so existing deployments upgrade without forcing an English source on Persian text.
 - **Shared deterministic core (v2.5.0)**: resolution, sanitization, direction, the gateway call, and file delivery live in one canonical core (`scripts/translation_core.py`) shared with the section-2b pipe. Both deployables are **generated** by `scripts/build_deployables.py` (which also re-splices these doc blocks to stay byte-identical) — edit the core or a `*.front` file, never the generated `.py`.
 
@@ -167,8 +168,10 @@ __all__ = [
     "parse_direction",
     "resolve_direction",
     "resolve_source",
+    "restore_images",
     "sanitize_document",
     "store_translation_file",
+    "strip_image_tokens",
     "strip_wrappers",
     "translation_relay_indices",
     "upload_translation_file",
@@ -180,15 +183,26 @@ TEXT_LIKE_EXT = (
 )
 _MAX_RAW_READ_BYTES = 20 * 1024 * 1024
 
-# Non-translatable artifacts. OCR-generated markdown (pymupdf4llm, docling,
-# tesseract post-processing) routinely embeds full base64 image payloads
-# inline. Sent to the MT model they are "translated" into garbage, blow the
-# token count up by orders of magnitude, and the inflated translation then
-# overflows the base model's context on the way back. Stripped before the
-# gateway call, in the tool that knows it is handling documents.
-_DATA_URI_RE = re.compile(r"data:[A-Za-z0-9/+.=-]+;base64,[A-Za-z0-9+/=\s]+")
+# Image protection. Images embedded in a document (OCR markdown from
+# pymupdf4llm/docling, HTML <img>) must survive the translation in place:
+# the model would mangle the tag or "translate" the alt text, so each image
+# is swapped for a short placeholder token the translator passes through,
+# and the original tag is restored into the translated document afterwards
+# (restore_images). A base64 data-URI payload therefore never reaches the
+# model (sent raw it is "translated" into garbage and blows the token count
+# up until the relay overflows the base model's context) — but it is no
+# longer discarded either: it comes back in the output.
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_HTML_IMG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+# Non-translatable payloads that are NOT images: raw base64 blobs outside
+# an image tag, HTML comments, and the other HTML tags (their inner text
+# is translatable). The payload class is single-line on purpose: base64
+# and text share an alphabet, so allowing whitespace here makes a raw
+# blob swallow the following line of ordinary text. (A data URI wrapped
+# across lines inside a markdown image tag is protected by _MD_IMAGE_RE
+# before this regex ever runs.)
+_DATA_URI_RE = re.compile(r"data:[A-Za-z0-9/+.=-]+;base64,[A-Za-z0-9+/=]+")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
 _HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
 _BLANK_RUN_RE = re.compile(r"\n{3,}")
 # Collapse the space runs left where tags/blobs were stripped, without
@@ -655,24 +669,67 @@ async def resolve_source(
 # --------------------------------------------------------------- sanitise
 
 
-def sanitize_document(text: str) -> str:
+def sanitize_document(text: str) -> tuple:
     """Remove non-translatable artifacts from a document before translation.
 
-    Order matters: data URIs first (they can contain anything, including
-    angle brackets that would confuse the tag stripping), then markdown
-    images (keeping the alt text, which *is* translatable), then HTML
-    comments and tags (keeping inner text). Collapses blank runs. Returns
-    the cleaned text; may be empty when the input was only images/binary.
+    Images (markdown ``![alt](src)`` with any src, and HTML ``<img>`` tags)
+    are protected, not removed: each is swapped for a short placeholder
+    token (``[[IMG:n]]``) that the MT model passes through, so the original
+    tag is restored into the translated document by restore_images. A
+    base64 data-URI payload therefore never reaches the model (sent raw it
+    is "translated" into garbage and blows the token count up until the
+    relay overflows the base model's context) — and it is no longer
+    discarded either. Everything else non-translatable (raw base64 outside
+    image tags, HTML comments, other HTML tags keeping their inner text) is
+    stripped as before. Collapses blank runs.
+
+    Returns ``(clean_text, images)`` where ``images`` is a list of
+    ``{"token", "tag"}`` dicts in document order. ``clean_text`` may be
+    tokens only (input that was only images/binary) — use
+    strip_image_tokens for the "no translatable text" check.
     """
     if not text:
-        return ""
+        return "", []
+    images = []
+
+    def _protect(match):
+        token = f"[[IMG:{len(images) + 1}]]"
+        images.append({"token": token, "tag": match.group(0)})
+        return token
+
+    text = _MD_IMAGE_RE.sub(_protect, text)
+    text = _HTML_IMG_RE.sub(_protect, text)
     text = _DATA_URI_RE.sub(" ", text)
-    text = _MD_IMAGE_RE.sub(lambda m: m.group(1).strip(), text)
     text = _HTML_COMMENT_RE.sub(" ", text)
     text = _HTML_TAG_RE.sub(" ", text)
     text = _BLANK_RUN_RE.sub("\n\n", text)
     text = _SPACE_RUN_RE.sub(" ", text)
+    return text.strip(), images
+
+
+def strip_image_tokens(text: str, images) -> str:
+    """The translatable text of a sanitized document: image placeholders
+    blanked out. Used for the "no translatable text" check and for language
+    detection (image URLs and alt text must not pollute the script census).
+    """
+    if not text:
+        return ""
+    for img in images:
+        text = text.replace(img["token"], " ")
     return text.strip()
+
+
+def restore_images(text: str, images) -> str:
+    """Put protected image tags back into the translated document.
+
+    A token the model dropped or altered is skipped — the image is lost
+    rather than misplaced.
+    """
+    if not text or not images:
+        return text
+    for img in images:
+        text = text.replace(img["token"], img["tag"])
+    return text
 
 
 # ------------------------------------------------------------ file text
@@ -1618,16 +1675,26 @@ class Tools:
             # "auto" instead of pinning every message to en→fa.
             source_lang = target_lang = None
 
-        resolved = info["text"]
+        raw = info["text"]
+
+        # OCR markdown and scraped pages carry non-translatable payloads
+        # (base64 image data, HTML). Images are protected as placeholder
+        # tokens (restored into the translation afterwards); raw payloads
+        # are stripped, so the model never sees them (translating them
+        # produces garbage and inflates the token count until the relay
+        # back through the base model overflows its context window).
+        resolved, images = sanitize_document(raw)
+        plain = strip_image_tokens(resolved, images)
 
         # Direction: explicit args > /translate command > inline directive >
         # user valves > auto (source detected; target defaults to Persian —
         # the product default; every active pair is supported)
-        # > system fallback > a localized guide. Resolved on `resolved or ""`
-        # so a bare language message ("to German") gets the inactive-language
-        # guide even when there is no text yet.
+        # > system fallback > a localized guide. Resolved on `plain or ""`
+        # (the text with image tokens blanked) so a bare language message
+        # ("to German") gets the inactive-language guide even when there is
+        # no text yet, and image URLs do not pollute the script census.
         direction = resolve_direction(
-            resolved or "",
+            plain or "",
             source_lang,
             target_lang,
             __user__,
@@ -1636,7 +1703,7 @@ class Tools:
             active,
         )
 
-        if not resolved:
+        if not plain:
             if unreadable_files:
                 names = ", ".join(unreadable_files[:3])
                 return (
@@ -1646,23 +1713,18 @@ class Tools:
                     "'Using Entire Document' upload mode (Settings → Interface → "
                     "File → Default Upload Mode) so the full text is available."
                 )
+            if resolved and raw.strip():
+                # Only images/markup left after protection: nothing to send.
+                return (
+                    "Error: The content contains no translatable text (only images, "
+                    "binary data, or markup). Nothing was sent to the translator."
+                )
             if direction["status"] == "inactive_lang":
                 return guide_text(
                     "inactive_lang", direction["detail"],
                     message_lang(current_text), active,
                 )
             return guide_text("no_text", None, message_lang(current_text), active)
-
-        # OCR markdown and scraped pages carry non-translatable payloads
-        # (base64 image data, HTML). Translating them produces garbage and
-        # inflates the token count until the relay back through the base
-        # model overflows its context window.
-        resolved = sanitize_document(resolved)
-        if not resolved:
-            return (
-                "Error: The content contains no translatable text (only images, "
-                "binary data, or markup). Nothing was sent to the translator."
-            )
 
         if direction["status"] != "ok":
             return guide_text(
@@ -1702,6 +1764,9 @@ class Tools:
                 timeout_seconds=self.valves.TIMEOUT_SECONDS,
             )
             result = client.translate(resolved, src, tgt, split_sentences)
+            # Put the protected image tags back where the model kept the
+            # placeholder tokens (before file storage and the relay).
+            result = restore_images(result, images)
 
             if __event_emitter__:
                 await __event_emitter__(
@@ -1873,8 +1938,10 @@ __all__ = [
     "parse_direction",
     "resolve_direction",
     "resolve_source",
+    "restore_images",
     "sanitize_document",
     "store_translation_file",
+    "strip_image_tokens",
     "strip_wrappers",
     "translation_relay_indices",
     "upload_translation_file",
@@ -1886,15 +1953,26 @@ TEXT_LIKE_EXT = (
 )
 _MAX_RAW_READ_BYTES = 20 * 1024 * 1024
 
-# Non-translatable artifacts. OCR-generated markdown (pymupdf4llm, docling,
-# tesseract post-processing) routinely embeds full base64 image payloads
-# inline. Sent to the MT model they are "translated" into garbage, blow the
-# token count up by orders of magnitude, and the inflated translation then
-# overflows the base model's context on the way back. Stripped before the
-# gateway call, in the tool that knows it is handling documents.
-_DATA_URI_RE = re.compile(r"data:[A-Za-z0-9/+.=-]+;base64,[A-Za-z0-9+/=\s]+")
+# Image protection. Images embedded in a document (OCR markdown from
+# pymupdf4llm/docling, HTML <img>) must survive the translation in place:
+# the model would mangle the tag or "translate" the alt text, so each image
+# is swapped for a short placeholder token the translator passes through,
+# and the original tag is restored into the translated document afterwards
+# (restore_images). A base64 data-URI payload therefore never reaches the
+# model (sent raw it is "translated" into garbage and blows the token count
+# up until the relay overflows the base model's context) — but it is no
+# longer discarded either: it comes back in the output.
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_HTML_IMG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+# Non-translatable payloads that are NOT images: raw base64 blobs outside
+# an image tag, HTML comments, and the other HTML tags (their inner text
+# is translatable). The payload class is single-line on purpose: base64
+# and text share an alphabet, so allowing whitespace here makes a raw
+# blob swallow the following line of ordinary text. (A data URI wrapped
+# across lines inside a markdown image tag is protected by _MD_IMAGE_RE
+# before this regex ever runs.)
+_DATA_URI_RE = re.compile(r"data:[A-Za-z0-9/+.=-]+;base64,[A-Za-z0-9+/=]+")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
 _HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
 _BLANK_RUN_RE = re.compile(r"\n{3,}")
 # Collapse the space runs left where tags/blobs were stripped, without
@@ -2361,24 +2439,67 @@ async def resolve_source(
 # --------------------------------------------------------------- sanitise
 
 
-def sanitize_document(text: str) -> str:
+def sanitize_document(text: str) -> tuple:
     """Remove non-translatable artifacts from a document before translation.
 
-    Order matters: data URIs first (they can contain anything, including
-    angle brackets that would confuse the tag stripping), then markdown
-    images (keeping the alt text, which *is* translatable), then HTML
-    comments and tags (keeping inner text). Collapses blank runs. Returns
-    the cleaned text; may be empty when the input was only images/binary.
+    Images (markdown ``![alt](src)`` with any src, and HTML ``<img>`` tags)
+    are protected, not removed: each is swapped for a short placeholder
+    token (``[[IMG:n]]``) that the MT model passes through, so the original
+    tag is restored into the translated document by restore_images. A
+    base64 data-URI payload therefore never reaches the model (sent raw it
+    is "translated" into garbage and blows the token count up until the
+    relay overflows the base model's context) — and it is no longer
+    discarded either. Everything else non-translatable (raw base64 outside
+    image tags, HTML comments, other HTML tags keeping their inner text) is
+    stripped as before. Collapses blank runs.
+
+    Returns ``(clean_text, images)`` where ``images`` is a list of
+    ``{"token", "tag"}`` dicts in document order. ``clean_text`` may be
+    tokens only (input that was only images/binary) — use
+    strip_image_tokens for the "no translatable text" check.
     """
     if not text:
-        return ""
+        return "", []
+    images = []
+
+    def _protect(match):
+        token = f"[[IMG:{len(images) + 1}]]"
+        images.append({"token": token, "tag": match.group(0)})
+        return token
+
+    text = _MD_IMAGE_RE.sub(_protect, text)
+    text = _HTML_IMG_RE.sub(_protect, text)
     text = _DATA_URI_RE.sub(" ", text)
-    text = _MD_IMAGE_RE.sub(lambda m: m.group(1).strip(), text)
     text = _HTML_COMMENT_RE.sub(" ", text)
     text = _HTML_TAG_RE.sub(" ", text)
     text = _BLANK_RUN_RE.sub("\n\n", text)
     text = _SPACE_RUN_RE.sub(" ", text)
+    return text.strip(), images
+
+
+def strip_image_tokens(text: str, images) -> str:
+    """The translatable text of a sanitized document: image placeholders
+    blanked out. Used for the "no translatable text" check and for language
+    detection (image URLs and alt text must not pollute the script census).
+    """
+    if not text:
+        return ""
+    for img in images:
+        text = text.replace(img["token"], " ")
     return text.strip()
+
+
+def restore_images(text: str, images) -> str:
+    """Put protected image tags back into the translated document.
+
+    A token the model dropped or altered is skipped — the image is lost
+    rather than misplaced.
+    """
+    if not text or not images:
+        return text
+    for img in images:
+        text = text.replace(img["token"], img["tag"])
+    return text
 
 
 # ------------------------------------------------------------ file text
@@ -3302,17 +3423,24 @@ class Pipe:
             include_assistant_history=False, directive=directive,
         )
         file_names = info["file_names"]
-        resolved = sanitize_document(info["text"])
+        # Images (markdown / <img>) are protected as placeholder tokens
+        # the translator passes through; they are restored into the
+        # translation afterwards. Everything else non-translatable is
+        # stripped before the gateway call.
+        raw = info["text"]
+        resolved, images = sanitize_document(raw)
+        plain = strip_image_tokens(resolved, images)
 
         # Direction: command > inline directive > user valves > auto
         # (source detected; target defaults to Persian — the product
         # default; every active pair is supported) > system fallback >
         # a localized guide when the user must decide or a language is
-        # not active. Resolved on `resolved or ""` so a bare language
-        # message ("to German") gets the inactive-language guide even
-        # when there is no text yet.
+        # not active. Resolved on `plain or ""` (image tokens blanked)
+        # so a bare language message ("to German") gets the
+        # inactive-language guide even when there is no text yet, and
+        # image URLs do not pollute the script census.
         direction = resolve_direction(
-            resolved or "",
+            plain or "",
             info["cmd_src"] or (directive[0] if directive else None),
             info["cmd_tgt"] or (directive[1] if directive else None),
             __user__,
@@ -3321,7 +3449,7 @@ class Pipe:
             active,
         )
 
-        if not resolved:
+        if not plain:
             if info["unreadable_files"]:
                 names = ", ".join(info["unreadable_files"][:3])
                 return (
@@ -3379,6 +3507,9 @@ class Pipe:
             result = await asyncio.to_thread(client.translate, resolved, src, tgt, split)
         except Exception as error:
             result = f"Translation connection error: {str(error)}"
+        # Put the protected image tags back where the model kept the
+        # placeholder tokens (before the file attachment and the reply).
+        result = restore_images(result, images)
 
         if __event_emitter__:
             await __event_emitter__(

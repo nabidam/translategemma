@@ -82,21 +82,79 @@ class TestPureHelpers:
 
 
 class TestSanitize:
-    def test_base64_stripped_alt_kept(self, core):
+    def test_hosted_image_protected_and_restored(self, core):
+        # The reported bug: an OCR-markdown image with a hosted URL used to
+        # be replaced by its (translated) alt text. Now the tag is
+        # protected and restored verbatim, in place.
+        t = "متن قبل\n![image](http://192.168.100.10:7072/images/someimage.png)\nمتن بعد"
+        out, images = core.sanitize_document(t)
+        assert "192.168.100.10" not in out
+        assert "![image]" not in out
+        assert out == "متن قبل\n[[IMG:1]]\nمتن بعد"
+        assert len(images) == 1
+        assert images[0] == {
+            "token": "[[IMG:1]]",
+            "tag": "![image](http://192.168.100.10:7072/images/someimage.png)",
+        }
+        # The model translates the prose and passes the token through.
+        translated = core.restore_images("متن قبل ترجمه [[IMG:1]] متن بعد ترجمه", images)
+        assert translated == (
+            "متن قبل ترجمه ![image](http://192.168.100.10:7072/images/someimage.png) "
+            "متن بعد ترجمه"
+        )
+
+    def test_base64_image_protected_not_sent_to_model(self, core):
         t = "Intro text\n![diagram](data:image/png;base64,iVBORw0KGgoAAAANS)\nOutro"
-        out = core.sanitize_document(t)
+        out, images = core.sanitize_document(t)
+        # The payload never reaches the model (token-count protection)...
         assert "iVBORw0KGgo" not in out
-        assert "diagram" in out
-        assert "Intro text" in out and "Outro" in out
+        assert "data:image" not in out
+        # ...and the whole tag comes back in the output (no more discarding,
+        # no more loose translated alt text).
+        assert "diagram" not in out
+        assert len(images) == 1
+        translated = core.restore_images("Intro text [[IMG:1]] Outro", images)
+        assert "![diagram](data:image/png;base64,iVBORw0KGgoAAAANS)" in translated
+
+    def test_img_html_tag_protected(self, core):
+        t = 'Before <img src="http://x.local/a.png" alt="a" /> after'
+        out, images = core.sanitize_document(t)
+        assert "x.local" not in out
+        assert out == "Before [[IMG:1]] after"
+        translated = core.restore_images("Before [[IMG:1]] after", images)
+        assert '<img src="http://x.local/a.png" alt="a" />' in translated
+
+    def test_restore_skips_dropped_tokens(self, core):
+        out, images = core.sanitize_document("a ![i](http://x/y.png) b")
+        # The model dropped the token: the image is lost, not misplaced.
+        assert core.restore_images("a b", images) == "a b"
+
+    def test_strip_image_tokens(self, core):
+        out, images = core.sanitize_document("متن ![i](http://x/y.png) متن")
+        plain = core.strip_image_tokens(out, images)
+        assert "[[IMG" not in plain
+        assert "متن" in plain
+        assert core.strip_image_tokens("", images) == ""
+
+    def test_raw_base64_still_stripped(self, core):
+        # A bare base64 payload that is NOT an image tag is still dropped.
+        out, images = core.sanitize_document(
+            "data:image/png;base64,iVBORw0KGgoAAAANS\nText"
+        )
+        assert "iVBORw0KGgo" not in out
+        assert images == []
+        assert "Text" in out
 
     def test_html_tags_stripped_inner_kept(self, core):
-        out = core.sanitize_document("A <b>bold</b> word <!-- comment --> end")
+        out, _ = core.sanitize_document("A <b>bold</b> word <!-- comment --> end")
         assert out == "A bold word end"
 
-    def test_image_only_empty(self, core):
-        # Alt text is translatable and deliberately kept; an image with no
-        # alt is the true "nothing left" case.
-        assert core.sanitize_document("![](data:image/png;base64,AAAA)") == ""
+    def test_image_only_tokens_only(self, core):
+        # No alt, no text: the sanitized doc is tokens only, and the
+        # translatable part is empty (the "no translatable text" case).
+        out, images = core.sanitize_document("![](data:image/png;base64,AAAA)")
+        assert out == "[[IMG:1]]"
+        assert core.strip_image_tokens(out, images) == ""
 
 
 class TestResolveFromMessages:

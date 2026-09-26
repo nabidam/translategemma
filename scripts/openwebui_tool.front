@@ -159,16 +159,26 @@ class Tools:
             # "auto" instead of pinning every message to en→fa.
             source_lang = target_lang = None
 
-        resolved = info["text"]
+        raw = info["text"]
+
+        # OCR markdown and scraped pages carry non-translatable payloads
+        # (base64 image data, HTML). Images are protected as placeholder
+        # tokens (restored into the translation afterwards); raw payloads
+        # are stripped, so the model never sees them (translating them
+        # produces garbage and inflates the token count until the relay
+        # back through the base model overflows its context window).
+        resolved, images = sanitize_document(raw)
+        plain = strip_image_tokens(resolved, images)
 
         # Direction: explicit args > /translate command > inline directive >
         # user valves > auto (source detected; target defaults to Persian —
         # the product default; every active pair is supported)
-        # > system fallback > a localized guide. Resolved on `resolved or ""`
-        # so a bare language message ("to German") gets the inactive-language
-        # guide even when there is no text yet.
+        # > system fallback > a localized guide. Resolved on `plain or ""`
+        # (the text with image tokens blanked) so a bare language message
+        # ("to German") gets the inactive-language guide even when there is
+        # no text yet, and image URLs do not pollute the script census.
         direction = resolve_direction(
-            resolved or "",
+            plain or "",
             source_lang,
             target_lang,
             __user__,
@@ -177,7 +187,7 @@ class Tools:
             active,
         )
 
-        if not resolved:
+        if not plain:
             if unreadable_files:
                 names = ", ".join(unreadable_files[:3])
                 return (
@@ -187,23 +197,18 @@ class Tools:
                     "'Using Entire Document' upload mode (Settings → Interface → "
                     "File → Default Upload Mode) so the full text is available."
                 )
+            if resolved and raw.strip():
+                # Only images/markup left after protection: nothing to send.
+                return (
+                    "Error: The content contains no translatable text (only images, "
+                    "binary data, or markup). Nothing was sent to the translator."
+                )
             if direction["status"] == "inactive_lang":
                 return guide_text(
                     "inactive_lang", direction["detail"],
                     message_lang(current_text), active,
                 )
             return guide_text("no_text", None, message_lang(current_text), active)
-
-        # OCR markdown and scraped pages carry non-translatable payloads
-        # (base64 image data, HTML). Translating them produces garbage and
-        # inflates the token count until the relay back through the base
-        # model overflows its context window.
-        resolved = sanitize_document(resolved)
-        if not resolved:
-            return (
-                "Error: The content contains no translatable text (only images, "
-                "binary data, or markup). Nothing was sent to the translator."
-            )
 
         if direction["status"] != "ok":
             return guide_text(
@@ -243,6 +248,9 @@ class Tools:
                 timeout_seconds=self.valves.TIMEOUT_SECONDS,
             )
             result = client.translate(resolved, src, tgt, split_sentences)
+            # Put the protected image tags back where the model kept the
+            # placeholder tokens (before file storage and the relay).
+            result = restore_images(result, images)
 
             if __event_emitter__:
                 await __event_emitter__(

@@ -705,3 +705,65 @@ class TestDelivery:
         entry = captured[0][0]
         assert entry["id"] == entry["url"]  # file id: /files/{id}/content
         assert entry["file"]["data"]["content"] == "TRANSLATION_OUTPUT"
+
+
+class TestImageProtection:
+    """OCR markdown with hosted image URLs (the other OpenWebUI model's
+    output) must keep its exact image tags in the translated reply —
+    pre-2.8 the pipe replaced each tag with the (translated) alt text
+    ("image" -> "تصویر") and lost the URL."""
+
+    def test_hosted_image_preserved_in_reply(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(
+            module,
+            calls,
+            translation="گزارش اینجا شروع می‌شود. [[IMG:1]] و اینجا تمام می‌شود.",
+        )
+        # The reported bug's shape: the OCR model's English markdown output
+        # (hosted image URLs) is fed to the pipe; the target defaults to
+        # Persian.
+        doc = (
+            "The report starts here.\n"
+            "![image](http://192.168.100.10:7072/images/someimage.png)\n"
+            "And it ends here."
+        )
+        out = _run_pipe(module, body={"messages": [user_msg(doc)], "stream": False})
+        sent = calls[0]["text"]
+        # The model sees the placeholder, never the URL or the alt word.
+        assert "192.168.100.10" not in sent
+        assert "![image]" not in sent
+        assert "[[IMG:1]]" in sent
+        # The exact tag is back in the reply, in the same place.
+        assert out == (
+            "گزارش اینجا شروع می‌شود. "
+            "![image](http://192.168.100.10:7072/images/someimage.png) "
+            "و اینجا تمام می‌شود."
+        )
+
+    def test_base64_image_not_sent_to_model(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        blob = "iVBORw0KGgo" * 100
+        # English doc: the target defaults to Persian, so it translates
+        # (no same-language no-op) and the image is protected.
+        doc = f"Before the chart.\n![chart](data:image/png;base64,{blob})\nAfter the chart."
+        _run_pipe(module, body={"messages": [user_msg(doc)], "stream": False})
+        sent = calls[0]["text"]
+        assert "iVBORw0KGgo" not in sent
+        assert "data:image" not in sent
+        assert "[[IMG:1]]" in sent
+
+    def test_image_only_document_guides_without_call(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        _make_capturing_backend(module, calls)
+        blob = "iVBORw0KGgo" * 100
+        out = _run_pipe(
+            module,
+            body={"messages": [user_msg(f"![](data:image/png;base64,{blob})")], "stream": False},
+        )
+        assert calls == []
+        assert "Nothing to translate" in out

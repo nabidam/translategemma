@@ -725,11 +725,12 @@ class TestLanguages:
 
 
 class TestSanitization:
-    """OCR markdown carries base64 image payloads and HTML; sending them to
-    the MT model produces garbage and overflows the relay back through the
-    base model. They must be stripped before the gateway call."""
+    """OCR markdown carries base64 image payloads and HTML. Images are
+    protected as placeholder tokens (never sent to the MT model, restored
+    into the translation afterwards); everything else non-translatable is
+    stripped before the gateway call."""
 
-    def test_base64_data_uri_stripped(self, monkeypatch):
+    def test_base64_data_uri_protected_not_sent_to_model(self, monkeypatch):
         module = _load_tool(monkeypatch)
         calls = []
         _make_capturing_backend(module, calls)
@@ -739,24 +740,36 @@ class TestSanitization:
         sent = calls[0]["text"]
         assert "iVBORw0KGgo" not in sent
         assert "data:image" not in sent
+        assert "[[IMG:1]]" in sent
+        assert "figure" not in sent
         assert "First paragraph about the method." in sent
         assert "Second paragraph about the results." in sent
 
-    def test_image_alt_text_kept(self, monkeypatch):
+    def test_hosted_image_preserved_in_output(self, monkeypatch):
+        # The reported bug: the OCR model's markdown image tags (hosted
+        # URLs) must come back in the translated reply, not the word
+        # "image" translated into the target language.
         module = _load_tool(monkeypatch)
         calls = []
-        _make_capturing_backend(module, calls)
-        blob = "AAAA" * 20
-        _run(
+        _make_capturing_backend(
             module,
-            text=f"The plot below. ![Training loss curve](data:image/png;base64,{blob}) It declines steadily.",
+            calls,
+            translation="The plot below. [[IMG:1]] It declines steadily.",
+        )
+        out = _run(
+            module,
+            text="The plot below. ![Training loss curve](http://192.168.100.10:7072/images/loss.png) It declines steadily.",
             __messages__=[],
             __files__=[],
         )
         sent = calls[0]["text"]
-        assert "Training loss curve" in sent
-        assert "It declines steadily." in sent
-        assert "base64" not in sent
+        assert "http://192.168.100.10:7072/images/loss.png" not in sent
+        assert "[[IMG:1]]" in sent
+        assert out == (
+            "The plot below. "
+            "![Training loss curve](http://192.168.100.10:7072/images/loss.png) "
+            "It declines steadily."
+        )
 
     def test_html_comments_and_tags_stripped(self, monkeypatch):
         module = _load_tool(monkeypatch)
@@ -781,21 +794,26 @@ class TestSanitization:
         assert out.startswith("Error: The content contains no translatable text")
         assert calls == []
 
-    def test_image_with_alt_keeps_only_alt(self, monkeypatch):
+    def test_image_tag_restored_after_translation(self, monkeypatch):
         module = _load_tool(monkeypatch)
         calls = []
-        _make_capturing_backend(module, calls)
+        _make_capturing_backend(
+            module,
+            calls,
+            translation="[[IMG:1]] and the caption continues.",
+        )
         blob = "iVBORw0KGgo" * 100
-        _run(
+        out = _run(
             module,
             text=f"![Figure 1: The plot](data:image/png;base64,{blob}) and the caption continues.",
             __messages__=[],
             __files__=[],
         )
         sent = calls[0]["text"]
-        assert "Figure 1: The plot" in sent
-        assert "and the caption continues." in sent
+        assert "Figure 1: The plot" not in sent
         assert "iVBORw0KGgo" not in sent
+        assert "[[IMG:1]]" in sent
+        assert out == f"![Figure 1: The plot](data:image/png;base64,{blob}) and the caption continues."
 
 
 class TestLargeTranslationAttachment:

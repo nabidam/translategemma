@@ -43,8 +43,10 @@ __all__ = [
     "parse_direction",
     "resolve_direction",
     "resolve_source",
+    "restore_images",
     "sanitize_document",
     "store_translation_file",
+    "strip_image_tokens",
     "strip_wrappers",
     "translation_relay_indices",
     "upload_translation_file",
@@ -56,15 +58,26 @@ TEXT_LIKE_EXT = (
 )
 _MAX_RAW_READ_BYTES = 20 * 1024 * 1024
 
-# Non-translatable artifacts. OCR-generated markdown (pymupdf4llm, docling,
-# tesseract post-processing) routinely embeds full base64 image payloads
-# inline. Sent to the MT model they are "translated" into garbage, blow the
-# token count up by orders of magnitude, and the inflated translation then
-# overflows the base model's context on the way back. Stripped before the
-# gateway call, in the tool that knows it is handling documents.
-_DATA_URI_RE = re.compile(r"data:[A-Za-z0-9/+.=-]+;base64,[A-Za-z0-9+/=\s]+")
+# Image protection. Images embedded in a document (OCR markdown from
+# pymupdf4llm/docling, HTML <img>) must survive the translation in place:
+# the model would mangle the tag or "translate" the alt text, so each image
+# is swapped for a short placeholder token the translator passes through,
+# and the original tag is restored into the translated document afterwards
+# (restore_images). A base64 data-URI payload therefore never reaches the
+# model (sent raw it is "translated" into garbage and blows the token count
+# up until the relay overflows the base model's context) — but it is no
+# longer discarded either: it comes back in the output.
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_HTML_IMG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+# Non-translatable payloads that are NOT images: raw base64 blobs outside
+# an image tag, HTML comments, and the other HTML tags (their inner text
+# is translatable). The payload class is single-line on purpose: base64
+# and text share an alphabet, so allowing whitespace here makes a raw
+# blob swallow the following line of ordinary text. (A data URI wrapped
+# across lines inside a markdown image tag is protected by _MD_IMAGE_RE
+# before this regex ever runs.)
+_DATA_URI_RE = re.compile(r"data:[A-Za-z0-9/+.=-]+;base64,[A-Za-z0-9+/=]+")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
 _HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
 _BLANK_RUN_RE = re.compile(r"\n{3,}")
 # Collapse the space runs left where tags/blobs were stripped, without
@@ -531,24 +544,67 @@ async def resolve_source(
 # --------------------------------------------------------------- sanitise
 
 
-def sanitize_document(text: str) -> str:
+def sanitize_document(text: str) -> tuple:
     """Remove non-translatable artifacts from a document before translation.
 
-    Order matters: data URIs first (they can contain anything, including
-    angle brackets that would confuse the tag stripping), then markdown
-    images (keeping the alt text, which *is* translatable), then HTML
-    comments and tags (keeping inner text). Collapses blank runs. Returns
-    the cleaned text; may be empty when the input was only images/binary.
+    Images (markdown ``![alt](src)`` with any src, and HTML ``<img>`` tags)
+    are protected, not removed: each is swapped for a short placeholder
+    token (``[[IMG:n]]``) that the MT model passes through, so the original
+    tag is restored into the translated document by restore_images. A
+    base64 data-URI payload therefore never reaches the model (sent raw it
+    is "translated" into garbage and blows the token count up until the
+    relay overflows the base model's context) — and it is no longer
+    discarded either. Everything else non-translatable (raw base64 outside
+    image tags, HTML comments, other HTML tags keeping their inner text) is
+    stripped as before. Collapses blank runs.
+
+    Returns ``(clean_text, images)`` where ``images`` is a list of
+    ``{"token", "tag"}`` dicts in document order. ``clean_text`` may be
+    tokens only (input that was only images/binary) — use
+    strip_image_tokens for the "no translatable text" check.
     """
     if not text:
-        return ""
+        return "", []
+    images = []
+
+    def _protect(match):
+        token = f"[[IMG:{len(images) + 1}]]"
+        images.append({"token": token, "tag": match.group(0)})
+        return token
+
+    text = _MD_IMAGE_RE.sub(_protect, text)
+    text = _HTML_IMG_RE.sub(_protect, text)
     text = _DATA_URI_RE.sub(" ", text)
-    text = _MD_IMAGE_RE.sub(lambda m: m.group(1).strip(), text)
     text = _HTML_COMMENT_RE.sub(" ", text)
     text = _HTML_TAG_RE.sub(" ", text)
     text = _BLANK_RUN_RE.sub("\n\n", text)
     text = _SPACE_RUN_RE.sub(" ", text)
+    return text.strip(), images
+
+
+def strip_image_tokens(text: str, images) -> str:
+    """The translatable text of a sanitized document: image placeholders
+    blanked out. Used for the "no translatable text" check and for language
+    detection (image URLs and alt text must not pollute the script census).
+    """
+    if not text:
+        return ""
+    for img in images:
+        text = text.replace(img["token"], " ")
     return text.strip()
+
+
+def restore_images(text: str, images) -> str:
+    """Put protected image tags back into the translated document.
+
+    A token the model dropped or altered is skipped — the image is lost
+    rather than misplaced.
+    """
+    if not text or not images:
+        return text
+    for img in images:
+        text = text.replace(img["token"], img["tag"])
+    return text
 
 
 # ------------------------------------------------------------ file text

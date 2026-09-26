@@ -137,17 +137,24 @@ class Pipe:
             include_assistant_history=False, directive=directive,
         )
         file_names = info["file_names"]
-        resolved = sanitize_document(info["text"])
+        # Images (markdown / <img>) are protected as placeholder tokens
+        # the translator passes through; they are restored into the
+        # translation afterwards. Everything else non-translatable is
+        # stripped before the gateway call.
+        raw = info["text"]
+        resolved, images = sanitize_document(raw)
+        plain = strip_image_tokens(resolved, images)
 
         # Direction: command > inline directive > user valves > auto
         # (source detected; target defaults to Persian — the product
         # default; every active pair is supported) > system fallback >
         # a localized guide when the user must decide or a language is
-        # not active. Resolved on `resolved or ""` so a bare language
-        # message ("to German") gets the inactive-language guide even
-        # when there is no text yet.
+        # not active. Resolved on `plain or ""` (image tokens blanked)
+        # so a bare language message ("to German") gets the
+        # inactive-language guide even when there is no text yet, and
+        # image URLs do not pollute the script census.
         direction = resolve_direction(
-            resolved or "",
+            plain or "",
             info["cmd_src"] or (directive[0] if directive else None),
             info["cmd_tgt"] or (directive[1] if directive else None),
             __user__,
@@ -156,7 +163,7 @@ class Pipe:
             active,
         )
 
-        if not resolved:
+        if not plain:
             if info["unreadable_files"]:
                 names = ", ".join(info["unreadable_files"][:3])
                 return (
@@ -214,6 +221,9 @@ class Pipe:
             result = await asyncio.to_thread(client.translate, resolved, src, tgt, split)
         except Exception as error:
             result = f"Translation connection error: {str(error)}"
+        # Put the protected image tags back where the model kept the
+        # placeholder tokens (before the file attachment and the reply).
+        result = restore_images(result, images)
 
         if __event_emitter__:
             await __event_emitter__(
