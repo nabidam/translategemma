@@ -99,8 +99,8 @@ This v2.8.0 tool implementation includes:
 - **Structure-preserving chunking**: For inputs exceeding 250 characters or containing newlines, it automatically sets `split_sentences: True`. The gateway splits the document into **blocks** (paragraphs, headings, list/table lines) and keeps the original separators as data: a block that fits the token budget translates as a whole unit (also the best unit for MT quality), an over-budget block descends to lines (structural blocks) or `pysbd` sentences with their original gaps (prose), and a unit still over budget is hard-sliced at token boundaries. Code fences (```/~~~) and `$$` math blocks pass through **verbatim** — they never reach the model. Rejoining is exact (`translated unit + original separator`), so the output keeps the input's markdown structure instead of collapsing to one line.
 - **Smart language direction (v2.7.0)**: the source language is **auto-detected from the text by Unicode script** (Latin→`en`, Arabic→`fa`, Cyrillic→`ru`, CJK→`zh` — a character census where the dominant script wins, so a Persian document full of English technical terms is still Persian). Target resolution, in order: explicit argument > `/translate` command > **direction words in the user's message** (English or Persian: "to English", "into Persian", "به فارسی", "from English", "از فارسی", "English to Russian", "از انگلیسی به فارسی", `en->fa`) > the user's personal valves > **Persian** (the supported default for every source) > the `DEFAULT_TARGET_LANG` valve (only consulted when Persian is not active) > a **guide**. The deployed SFT-merged model obeys the target instruction **only from an English source**; from any other source it produces Persian only (any other target makes it echo the source language — verified 2026-09-17 against the live checkpoint). So the supported matrix is **en → any active language, ru/zh → fa only, fa → nothing to translate**, and a pair outside it (e.g. Persian→English, Russian→Chinese) gets an **unsupported-pair guide** instead of a silently wrong translation. All guides are localized (Persian message → Persian guide) and returned instead of guessing: Persian input (nothing to translate), an unsupported pair, undetectable source, source==target, or a language outside the `ACTIVE_LANGUAGES` valve (default `en,fa,ru,zh`) each get a short guide with the exact phrasings that work — including the bare follow-up: after a guide, the user answers with just "to Persian" / "به فارسی" and the tool re-resolves the same text from the file/history (a stateless two-step, no re-paste). A document body containing "to English" is never hijacked: only short instruction lines (or the whole message when it is short) are parsed for direction. Valve values saved before the auto-direction upgrade keep the old default pair (`en`, `fa`) — that exact pair, in the personal or the system valves, is read as "auto" so it can no longer pin every message to English→Persian; a valve saved with a language *name* ("Persian") is mapped to its code. If a direction still looks forced, open the chat's valve button and clear the personal source/target fields (blank = auto).
 - **Every active language pair (v2.8.0)**: hybrid serving (2026-09-18) routes en→fa to the SFT adapter and every other direction to the stock 12B base, which translates all active languages both ways — so the v2.7.0 capability matrix above is retired: every active `src≠tgt` pair now translates (Persian→English is a real translation now, no unsupported-pair guide), and the target default of Persian is a product default, not a model constraint. The v2.7.0 behaviour stands as the pre-2.8 description.
-- **Structural preservation (v2.8.0)**: embedded images — markdown `![alt](url)` (any source, including base64 data URIs) and HTML `<img>` tags — and tables — markdown `|`-row blocks (separator row required, code fences excluded) and HTML `<table>` blocks — are swapped for short placeholder tokens (`[[IMG:n]]` / `[[TBL:n]]`) before the gateway call, and the original text is restored into the translated document at the same positions, so the translated markdown keeps its exact image references (e.g. OpenWebUI OCR output whose images are hosted URLs) and its tables stay tables (measured 2026-09-18: the MT model flattens a 5-column markdown table into ONE run-on line and mangles `10^(20)` to `10 20` — so tables come back verbatim, cell text in the source language, conventional for scientific tables; the table's caption paragraph still translates normally). A base64 payload still never reaches the MT model (the v2.2 token-count protection), but it is no longer discarded. Restoration is two-pass: the exact token first, then a number-anchored loose pass — the model sometimes localizes a token's inside while keeping the double brackets and the number (measured on the live gateway 2026-09-18, en→fa long document: `[[IMG:1]]` came back as `[[ تصویر : 1 ]]`), so the unit is recovered by its number (easternized digits normalized). A token the model drops entirely is lost, not misplaced. Pre-2.8, images were stripped and only their (translated) alt text remained.
-- **User & Global Valves**: `ACTIVE_LANGUAGES` (comma-separated active set), `DEFAULT_SOURCE_LANG` (blank = auto-detect; set to force), `DEFAULT_TARGET_LANG` (blank = Persian default; only consulted when Persian is not active — it then applies to every source, since all pairs are supported), plus per-user `source_lang`/`target_lang`. The pre-2.6 saved default pair (`en`, `fa`) is read as "auto" so existing deployments upgrade without forcing an English source on Persian text.
+- **Structural preservation (v2.8.0)**: embedded images — markdown `![alt](url)` (any source, including base64 data URIs) and HTML `<img>` tags — and tables — markdown `|`-row blocks (separator row required, code fences excluded) and HTML `<table>` blocks — are swapped for short placeholder tokens (`[[IMG:n]]` / `[[TBL:n]]`) before the gateway call, and the original text is restored into the translated document at the same positions, so the translated markdown keeps its exact image references (e.g. OpenWebUI OCR output whose images are hosted URLs) and its tables stay tables (measured 2026-09-18: the MT model flattens a 5-column markdown table into ONE run-on line and mangles `10^(20)` to `10 20` — so tables come back verbatim, cell text in the source language, conventional for scientific tables; the table's caption paragraph still translates normally). Optionally, cell content is translated instead: the `TRANSLATE_TABLE_CELLS` valve (default off, tool and pipe) sends each table to the gateway once, its rows joined by blank lines so the gateway translates each row as its own segment and rejoins them exactly, then rebuilds the table locally — a row whose structure the model mangles (pipe count changed) and any failed call keep their original rows/whole table verbatim. A base64 payload still never reaches the MT model (the v2.2 token-count protection), but it is no longer discarded. Restoration is two-pass: the exact token first, then a number-anchored loose pass — the model sometimes localizes a token's inside while keeping the double brackets and the number (measured on the live gateway 2026-09-18, en→fa long document: `[[IMG:1]]` came back as `[[ تصویر : 1 ]]`), so the unit is recovered by its number (easternized digits normalized). A token the model drops entirely is lost, not misplaced. Pre-2.8, images were stripped and only their (translated) alt text remained.
+- **User & Global Valves**: `ACTIVE_LANGUAGES` (comma-separated active set), `DEFAULT_SOURCE_LANG` (blank = auto-detect; set to force), `DEFAULT_TARGET_LANG` (blank = Persian default; only consulted when Persian is not active — it then applies to every source, since all pairs are supported), `TRANSLATE_TABLE_CELLS` (default off — translate table cell content row-wise instead of restoring tables verbatim; see Structural preservation), plus per-user `source_lang`/`target_lang`. The pre-2.6 saved default pair (`en`, `fa`) is read as "auto" so existing deployments upgrade without forcing an English source on Persian text.
 - **Shared deterministic core (v2.5.0)**: resolution, sanitization, direction, the gateway call, and file delivery live in one canonical core (`scripts/translation_core.py`) shared with the section-2b pipe. Both deployables are **generated** by `scripts/build_deployables.py` (which also re-splices these doc blocks to stay byte-identical) — edit the core or a `*.front` file, never the generated `.py`.
 
 **Resolution order** (first match wins):
@@ -172,6 +172,7 @@ __all__ = [
     "sanitize_document",
     "store_translation_file",
     "strip_protected_tokens",
+    "translate_table_cells",
     "strip_wrappers",
     "translation_relay_indices",
     "upload_translation_file",
@@ -784,6 +785,55 @@ def strip_protected_tokens(text: str, protected) -> str:
     return text.strip()
 
 
+# A table row that contains translatable letters (not just numbers, units,
+# citations, or bold markers): rows without are kept verbatim and never
+# sent to the model.
+_ROW_TEXT_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF]")
+# The failure strings TranslationClient.translate returns instead of a
+# translation.
+_CLIENT_ERROR_PREFIXES = ("Error", "Gateway", "vLLM", "No translation")
+
+
+def translate_table_cells(table: str, client, src: str, tgt: str, split_sentences: bool) -> str:
+    """Translate the rows of a protected table through the gateway.
+
+    Sending a whole table in one prompt is exactly what the model flattens
+    into a run-on line, so the rows go in ONE call joined by blank lines:
+    the gateway translates each row as its own short segment and rejoins
+    with the original separators (its structure-preserving contract). The
+    separator row and rows without translatable text (numbers, units,
+    citations) are kept verbatim and never sent. A row whose pipe count
+    changes (the model mangled its structure) falls back to the original
+    row; a response whose row count does not match keeps the whole table
+    verbatim. Any failure returns the table unchanged — cell translation
+    must never lose the table.
+    """
+    lines = table.split("\n")
+    send_idx = [
+        i for i, line in enumerate(lines)
+        if not _TABLE_SEP_RE.match(line) and _ROW_TEXT_RE.search(line)
+    ]
+    if not send_idx:
+        return table
+    try:
+        translated_all = client.translate(
+            "\n\n".join(lines[i] for i in send_idx), src, tgt, split_sentences
+        )
+    except Exception:
+        return table
+    if translated_all.startswith(_CLIENT_ERROR_PREFIXES):
+        return table
+    translated_rows = translated_all.split("\n\n")
+    if len(translated_rows) != len(send_idx):
+        return table
+    out = list(lines)
+    for pos, idx in enumerate(send_idx):
+        row = translated_rows[pos].strip()
+        if row and row.count("|") == lines[idx].count("|"):
+            out[idx] = row
+    return "\n".join(out)
+
+
 # The model sometimes localizes a token's INSIDE while keeping the double
 # brackets and the number (measured 2026-09-18 on the live hybrid gateway,
 # en->fa, long document: "[[IMG:1]]" came back as "[[ تصویر : 1 ]]" —
@@ -793,7 +843,15 @@ _PROTECTED_LOOSE_RE = re.compile(r"\[\[\s*([^\[\]]{0,32}?)\s*\]\]")
 _EASTERN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢۳۴۵۶۷۸۹", "01234567890123456789")
 
 
-def restore_protected(text: str, protected) -> str:
+def restore_protected(
+    text: str,
+    protected,
+    client=None,
+    src=None,
+    tgt=None,
+    split_sentences: bool = True,
+    translate_cells: bool = False,
+) -> str:
     """Put protected image/table units back into the translated document.
 
     Two passes: the exact token first, then a number-anchored loose pass
@@ -801,12 +859,28 @@ def restore_protected(text: str, protected) -> str:
     spaced, digits easternized) — a double-bracket group is matched by the
     first number inside it. A token the model dropped entirely is skipped —
     the unit is lost rather than misplaced.
+
+    With ``translate_cells=True`` and a ``client``, each table token that
+    survived EXACTLY is first translated cell-wise via
+    translate_table_cells (localized tokens fall back to the verbatim
+    table, and a failed cell call never loses the table).
     """
     if not text or not protected:
         return text
+    items = []
     for item in protected:
+        tag = item["tag"]
+        if (
+            translate_cells
+            and client is not None
+            and item["token"].startswith("[[TBL:")
+            and item["token"] in text
+        ):
+            tag = translate_table_cells(tag, client, src, tgt, split_sentences)
+        items.append({"token": item["token"], "tag": tag})
+    for item in items:
         text = text.replace(item["token"], item["tag"])
-    by_number = {str(i + 1): item["tag"] for i, item in enumerate(protected)}
+    by_number = {str(i + 1): item["tag"] for i, item in enumerate(items)}
     if not by_number:
         return text
 
@@ -1684,6 +1758,16 @@ class Tools:
                 "file only for large results."
             ),
         )
+        TRANSLATE_TABLE_CELLS: bool = Field(
+            default=False,
+            description=(
+                "Translate the content of table cells: each table is sent to the "
+                "gateway once, one row per segment, and rebuilt locally — a row "
+                "the model mangles is kept verbatim. Off = tables are restored "
+                "verbatim in their source language (conventional for scientific "
+                "tables)."
+            ),
+        )
 
     class UserValves(BaseModel):
         source_lang: str = Field(
@@ -1857,8 +1941,18 @@ class Tools:
             )
             result = client.translate(resolved, src, tgt, split_sentences)
             # Put the protected image/table units back where the model kept
-            # the placeholder tokens (before file storage and the relay).
-            result = restore_protected(result, protected)
+            # the placeholder tokens (before file storage and the relay);
+            # with the valve on, surviving table tokens are translated
+            # cell-wise first.
+            result = restore_protected(
+                result,
+                protected,
+                client=client,
+                src=src,
+                tgt=tgt,
+                split_sentences=split_sentences,
+                translate_cells=self.valves.TRANSLATE_TABLE_CELLS,
+            )
 
             if __event_emitter__:
                 await __event_emitter__(
@@ -1971,7 +2065,9 @@ history — no re-paste, no re-upload.
 Valves: the tool's gateway/language/timeout valves (same defaults —
 `ACTIVE_LANGUAGES`, `DEFAULT_SOURCE_LANG`, `DEFAULT_TARGET_LANG`) plus
 `ATTACH_FILE` (default on — the translation is always part of the reply;
-the file is a convenience copy). The pipe has no `RELAY_MAX_CHARS`: there is
+the file is a convenience copy) and `TRANSLATE_TABLE_CELLS` (default off —
+translate table cell content row-wise instead of restoring tables verbatim;
+see Structural preservation). The pipe has no `RELAY_MAX_CHARS`: there is
 no base model to protect.
 
 and paste (identical to `scripts/openwebui_pipe.py`):
@@ -2034,6 +2130,7 @@ __all__ = [
     "sanitize_document",
     "store_translation_file",
     "strip_protected_tokens",
+    "translate_table_cells",
     "strip_wrappers",
     "translation_relay_indices",
     "upload_translation_file",
@@ -2646,6 +2743,55 @@ def strip_protected_tokens(text: str, protected) -> str:
     return text.strip()
 
 
+# A table row that contains translatable letters (not just numbers, units,
+# citations, or bold markers): rows without are kept verbatim and never
+# sent to the model.
+_ROW_TEXT_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF]")
+# The failure strings TranslationClient.translate returns instead of a
+# translation.
+_CLIENT_ERROR_PREFIXES = ("Error", "Gateway", "vLLM", "No translation")
+
+
+def translate_table_cells(table: str, client, src: str, tgt: str, split_sentences: bool) -> str:
+    """Translate the rows of a protected table through the gateway.
+
+    Sending a whole table in one prompt is exactly what the model flattens
+    into a run-on line, so the rows go in ONE call joined by blank lines:
+    the gateway translates each row as its own short segment and rejoins
+    with the original separators (its structure-preserving contract). The
+    separator row and rows without translatable text (numbers, units,
+    citations) are kept verbatim and never sent. A row whose pipe count
+    changes (the model mangled its structure) falls back to the original
+    row; a response whose row count does not match keeps the whole table
+    verbatim. Any failure returns the table unchanged — cell translation
+    must never lose the table.
+    """
+    lines = table.split("\n")
+    send_idx = [
+        i for i, line in enumerate(lines)
+        if not _TABLE_SEP_RE.match(line) and _ROW_TEXT_RE.search(line)
+    ]
+    if not send_idx:
+        return table
+    try:
+        translated_all = client.translate(
+            "\n\n".join(lines[i] for i in send_idx), src, tgt, split_sentences
+        )
+    except Exception:
+        return table
+    if translated_all.startswith(_CLIENT_ERROR_PREFIXES):
+        return table
+    translated_rows = translated_all.split("\n\n")
+    if len(translated_rows) != len(send_idx):
+        return table
+    out = list(lines)
+    for pos, idx in enumerate(send_idx):
+        row = translated_rows[pos].strip()
+        if row and row.count("|") == lines[idx].count("|"):
+            out[idx] = row
+    return "\n".join(out)
+
+
 # The model sometimes localizes a token's INSIDE while keeping the double
 # brackets and the number (measured 2026-09-18 on the live hybrid gateway,
 # en->fa, long document: "[[IMG:1]]" came back as "[[ تصویر : 1 ]]" —
@@ -2655,7 +2801,15 @@ _PROTECTED_LOOSE_RE = re.compile(r"\[\[\s*([^\[\]]{0,32}?)\s*\]\]")
 _EASTERN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢۳۴۵۶۷۸۹", "01234567890123456789")
 
 
-def restore_protected(text: str, protected) -> str:
+def restore_protected(
+    text: str,
+    protected,
+    client=None,
+    src=None,
+    tgt=None,
+    split_sentences: bool = True,
+    translate_cells: bool = False,
+) -> str:
     """Put protected image/table units back into the translated document.
 
     Two passes: the exact token first, then a number-anchored loose pass
@@ -2663,12 +2817,28 @@ def restore_protected(text: str, protected) -> str:
     spaced, digits easternized) — a double-bracket group is matched by the
     first number inside it. A token the model dropped entirely is skipped —
     the unit is lost rather than misplaced.
+
+    With ``translate_cells=True`` and a ``client``, each table token that
+    survived EXACTLY is first translated cell-wise via
+    translate_table_cells (localized tokens fall back to the verbatim
+    table, and a failed cell call never loses the table).
     """
     if not text or not protected:
         return text
+    items = []
     for item in protected:
+        tag = item["tag"]
+        if (
+            translate_cells
+            and client is not None
+            and item["token"].startswith("[[TBL:")
+            and item["token"] in text
+        ):
+            tag = translate_table_cells(tag, client, src, tgt, split_sentences)
+        items.append({"token": item["token"], "tag": tag})
+    for item in items:
         text = text.replace(item["token"], item["tag"])
-    by_number = {str(i + 1): item["tag"] for i, item in enumerate(protected)}
+    by_number = {str(i + 1): item["tag"] for i, item in enumerate(items)}
     if not by_number:
         return text
 
@@ -3557,6 +3727,16 @@ class Pipe:
                 "of the reply itself; the file is a convenience copy."
             ),
         )
+        TRANSLATE_TABLE_CELLS: bool = Field(
+            default=False,
+            description=(
+                "Translate the content of table cells: each table is sent to the "
+                "gateway once, one row per segment, and rebuilt locally — a row "
+                "the model mangles is kept verbatim. Off = tables are restored "
+                "verbatim in their source language (conventional for scientific "
+                "tables)."
+            ),
+        )
 
     class UserValves(BaseModel):
         source_lang: str = Field(
@@ -3691,8 +3871,18 @@ class Pipe:
         except Exception as error:
             result = f"Translation connection error: {str(error)}"
         # Put the protected image/table units back where the model kept
-        # the placeholder tokens (before the file attachment and the reply).
-        result = restore_protected(result, protected)
+        # the placeholder tokens (before the file attachment and the reply);
+        # with the valve on, surviving table tokens are translated cell-wise
+        # first (verbatim fallback on any failure).
+        result = restore_protected(
+            result,
+            protected,
+            client=client,
+            src=src,
+            tgt=tgt,
+            split_sentences=split,
+            translate_cells=self.valves.TRANSLATE_TABLE_CELLS,
+        )
 
         if __event_emitter__:
             await __event_emitter__(

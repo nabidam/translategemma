@@ -66,14 +66,20 @@ def _load_tool(monkeypatch):
 
 
 def _make_capturing_backend(module, calls, translation="TRANSLATION_OUTPUT"):
-    class FakeResp:
-        status_code = 200
-
-        def json(self):
-            return {"translation": translation}
-
+    """`translation` may be a str or a callable(payload) -> str, so one
+    stub can answer the main call and the per-row table-cell calls
+    differently."""
     def fake_post(url, json=None, timeout=None):
-        calls.append(dict(json))
+        json_body = dict(json)
+        calls.append(json_body)
+        value = translation(json_body) if callable(translation) else translation
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {"translation": value}
+
         return FakeResp()
 
     module.requests.post = fake_post
@@ -855,6 +861,39 @@ class TestSanitization:
         )
         assert out.startswith("Error: The content contains no translatable text")
         assert calls == []
+
+    def test_valve_off_table_verbatim_single_call(self, monkeypatch):
+        module = _load_tool(monkeypatch)
+        calls = []
+        table = "| Model | BLEU |\n| --- | --- |\n| Base EN | 27.3 |"
+        _make_capturing_backend(module, calls, translation="مستند\n\n[[TBL:1]]")
+        out = _run(
+            module, text="doc\n\n" + table, __messages__=[], __files__=[]
+        )
+        assert out == "مستند\n\n" + table
+        assert len(calls) == 1
+
+    def test_valve_on_table_cells_translated(self, monkeypatch):
+        module = _load_tool(monkeypatch)
+        calls = []
+        table = "| Model | BLEU |\n| --- | --- |\n| Base EN | 27.3 |"
+
+        def respond(payload):
+            if payload["text"].startswith("|"):
+                return payload["text"].replace("Base EN", "پایه")
+            return "مستند\n\n[[TBL:1]]"
+
+        _make_capturing_backend(module, calls, translation=respond)
+        out = _run(
+            module,
+            valves={"TRANSLATE_TABLE_CELLS": True},
+            text="doc\n\n" + table,
+            __messages__=[],
+            __files__=[],
+        )
+        assert out == "مستند\n\n| Model | BLEU |\n| --- | --- |\n| پایه | 27.3 |"
+        assert len(calls) == 2
+        assert calls[1]["text"] == "| Model | BLEU |\n\n| Base EN | 27.3 |"
 
 
 class TestLargeTranslationAttachment:

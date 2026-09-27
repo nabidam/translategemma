@@ -90,6 +90,16 @@ class Pipe:
                 "of the reply itself; the file is a convenience copy."
             ),
         )
+        TRANSLATE_TABLE_CELLS: bool = Field(
+            default=False,
+            description=(
+                "Translate the content of table cells: each table is sent to the "
+                "gateway once, one row per segment, and rebuilt locally — a row "
+                "the model mangles is kept verbatim. Off = tables are restored "
+                "verbatim in their source language (conventional for scientific "
+                "tables)."
+            ),
+        )
 
     class UserValves(BaseModel):
         source_lang: str = Field(
@@ -224,8 +234,18 @@ class Pipe:
         except Exception as error:
             result = f"Translation connection error: {str(error)}"
         # Put the protected image/table units back where the model kept
-        # the placeholder tokens (before the file attachment and the reply).
-        result = restore_protected(result, protected)
+        # the placeholder tokens (before the file attachment and the reply);
+        # with the valve on, surviving table tokens are translated cell-wise
+        # first (verbatim fallback on any failure).
+        result = restore_protected(
+            result,
+            protected,
+            client=client,
+            src=src,
+            tgt=tgt,
+            split_sentences=split,
+            translate_cells=self.valves.TRANSLATE_TABLE_CELLS,
+        )
 
         if __event_emitter__:
             await __event_emitter__(

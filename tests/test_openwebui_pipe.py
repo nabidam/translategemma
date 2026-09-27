@@ -70,14 +70,20 @@ def _load_pipe(monkeypatch):
 
 
 def _make_capturing_backend(module, calls, translation="TRANSLATION_OUTPUT"):
-    class FakeResp:
-        status_code = 200
-
-        def json(self):
-            return {"translation": translation}
-
+    """`translation` may be a str or a callable(payload) -> str, so one
+    stub can answer the main call and the per-row table-cell calls
+    differently."""
     def fake_post(url, json=None, timeout=None):
-        calls.append(dict(json))
+        json_body = dict(json)
+        calls.append(json_body)
+        value = translation(json_body) if callable(translation) else translation
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {"translation": value}
+
         return FakeResp()
 
     module.requests.post = fake_post
@@ -816,3 +822,59 @@ class TestStructureProtection:
         assert "ByteNet" not in sent
         assert "[[TBL:1]]" in sent
         assert out == "جدول ۲.\n\n" + table + "\n\nپاراگراف بعد."
+
+
+class TestTableCellTranslation:
+    """Valve TRANSLATE_TABLE_CELLS (off by default): per-row cell
+    translation — the rows of each table go to the gateway in one call,
+    joined by blank lines, and are rebuilt locally with verbatim fallback."""
+
+    def test_valve_off_table_verbatim_single_call(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        table = "| Model | BLEU |\n| --- | --- |\n| Base EN | 27.3 |"
+        _make_capturing_backend(module, calls, translation="مستند\n\n[[TBL:1]]")
+        out = _run_pipe(
+            module, body={"messages": [user_msg("doc\n\n" + table)], "stream": False}
+        )
+        assert out == "مستند\n\n" + table
+        assert len(calls) == 1
+
+    def test_valve_on_rows_translated(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        table = "| Model | BLEU |\n| --- | --- |\n| Base EN | 27.3 |"
+
+        def respond(payload):
+            if payload["text"].startswith("|"):
+                return payload["text"].replace("Base EN", "پایه")
+            return "مستند\n\n[[TBL:1]]"
+
+        _make_capturing_backend(module, calls, translation=respond)
+        out = _run_pipe(
+            module,
+            valves={"TRANSLATE_TABLE_CELLS": True},
+            body={"messages": [user_msg("doc\n\n" + table)], "stream": False},
+        )
+        assert out == "مستند\n\n| Model | BLEU |\n| --- | --- |\n| پایه | 27.3 |"
+        # One main call + one per-table call carrying both text rows.
+        assert len(calls) == 2
+        assert calls[1]["text"] == "| Model | BLEU |\n\n| Base EN | 27.3 |"
+
+    def test_valve_on_row_mangled_falls_back(self, monkeypatch):
+        module = _load_pipe(monkeypatch)
+        calls = []
+        table = "| a | b |\n| --- | --- |\n| 1 EN | 2 EN |"
+
+        def respond(payload):
+            if payload["text"].startswith("|"):
+                return "a b merged"
+            return "مستند\n\n[[TBL:1]]"
+
+        _make_capturing_backend(module, calls, translation=respond)
+        out = _run_pipe(
+            module,
+            valves={"TRANSLATE_TABLE_CELLS": True},
+            body={"messages": [user_msg("doc\n\n" + table)], "stream": False},
+        )
+        assert out == "مستند\n\n" + table

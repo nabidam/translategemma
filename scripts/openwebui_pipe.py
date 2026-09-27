@@ -55,6 +55,7 @@ __all__ = [
     "sanitize_document",
     "store_translation_file",
     "strip_protected_tokens",
+    "translate_table_cells",
     "strip_wrappers",
     "translation_relay_indices",
     "upload_translation_file",
@@ -667,6 +668,55 @@ def strip_protected_tokens(text: str, protected) -> str:
     return text.strip()
 
 
+# A table row that contains translatable letters (not just numbers, units,
+# citations, or bold markers): rows without are kept verbatim and never
+# sent to the model.
+_ROW_TEXT_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF]")
+# The failure strings TranslationClient.translate returns instead of a
+# translation.
+_CLIENT_ERROR_PREFIXES = ("Error", "Gateway", "vLLM", "No translation")
+
+
+def translate_table_cells(table: str, client, src: str, tgt: str, split_sentences: bool) -> str:
+    """Translate the rows of a protected table through the gateway.
+
+    Sending a whole table in one prompt is exactly what the model flattens
+    into a run-on line, so the rows go in ONE call joined by blank lines:
+    the gateway translates each row as its own short segment and rejoins
+    with the original separators (its structure-preserving contract). The
+    separator row and rows without translatable text (numbers, units,
+    citations) are kept verbatim and never sent. A row whose pipe count
+    changes (the model mangled its structure) falls back to the original
+    row; a response whose row count does not match keeps the whole table
+    verbatim. Any failure returns the table unchanged — cell translation
+    must never lose the table.
+    """
+    lines = table.split("\n")
+    send_idx = [
+        i for i, line in enumerate(lines)
+        if not _TABLE_SEP_RE.match(line) and _ROW_TEXT_RE.search(line)
+    ]
+    if not send_idx:
+        return table
+    try:
+        translated_all = client.translate(
+            "\n\n".join(lines[i] for i in send_idx), src, tgt, split_sentences
+        )
+    except Exception:
+        return table
+    if translated_all.startswith(_CLIENT_ERROR_PREFIXES):
+        return table
+    translated_rows = translated_all.split("\n\n")
+    if len(translated_rows) != len(send_idx):
+        return table
+    out = list(lines)
+    for pos, idx in enumerate(send_idx):
+        row = translated_rows[pos].strip()
+        if row and row.count("|") == lines[idx].count("|"):
+            out[idx] = row
+    return "\n".join(out)
+
+
 # The model sometimes localizes a token's INSIDE while keeping the double
 # brackets and the number (measured 2026-09-18 on the live hybrid gateway,
 # en->fa, long document: "[[IMG:1]]" came back as "[[ تصویر : 1 ]]" —
@@ -676,7 +726,15 @@ _PROTECTED_LOOSE_RE = re.compile(r"\[\[\s*([^\[\]]{0,32}?)\s*\]\]")
 _EASTERN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢۳۴۵۶۷۸۹", "01234567890123456789")
 
 
-def restore_protected(text: str, protected) -> str:
+def restore_protected(
+    text: str,
+    protected,
+    client=None,
+    src=None,
+    tgt=None,
+    split_sentences: bool = True,
+    translate_cells: bool = False,
+) -> str:
     """Put protected image/table units back into the translated document.
 
     Two passes: the exact token first, then a number-anchored loose pass
@@ -684,12 +742,28 @@ def restore_protected(text: str, protected) -> str:
     spaced, digits easternized) — a double-bracket group is matched by the
     first number inside it. A token the model dropped entirely is skipped —
     the unit is lost rather than misplaced.
+
+    With ``translate_cells=True`` and a ``client``, each table token that
+    survived EXACTLY is first translated cell-wise via
+    translate_table_cells (localized tokens fall back to the verbatim
+    table, and a failed cell call never loses the table).
     """
     if not text or not protected:
         return text
+    items = []
     for item in protected:
+        tag = item["tag"]
+        if (
+            translate_cells
+            and client is not None
+            and item["token"].startswith("[[TBL:")
+            and item["token"] in text
+        ):
+            tag = translate_table_cells(tag, client, src, tgt, split_sentences)
+        items.append({"token": item["token"], "tag": tag})
+    for item in items:
         text = text.replace(item["token"], item["tag"])
-    by_number = {str(i + 1): item["tag"] for i, item in enumerate(protected)}
+    by_number = {str(i + 1): item["tag"] for i, item in enumerate(items)}
     if not by_number:
         return text
 
@@ -1578,6 +1652,16 @@ class Pipe:
                 "of the reply itself; the file is a convenience copy."
             ),
         )
+        TRANSLATE_TABLE_CELLS: bool = Field(
+            default=False,
+            description=(
+                "Translate the content of table cells: each table is sent to the "
+                "gateway once, one row per segment, and rebuilt locally — a row "
+                "the model mangles is kept verbatim. Off = tables are restored "
+                "verbatim in their source language (conventional for scientific "
+                "tables)."
+            ),
+        )
 
     class UserValves(BaseModel):
         source_lang: str = Field(
@@ -1712,8 +1796,18 @@ class Pipe:
         except Exception as error:
             result = f"Translation connection error: {str(error)}"
         # Put the protected image/table units back where the model kept
-        # the placeholder tokens (before the file attachment and the reply).
-        result = restore_protected(result, protected)
+        # the placeholder tokens (before the file attachment and the reply);
+        # with the valve on, surviving table tokens are translated cell-wise
+        # first (verbatim fallback on any failure).
+        result = restore_protected(
+            result,
+            protected,
+            client=client,
+            src=src,
+            tgt=tgt,
+            split_sentences=split,
+            translate_cells=self.valves.TRANSLATE_TABLE_CELLS,
+        )
 
         if __event_emitter__:
             await __event_emitter__(

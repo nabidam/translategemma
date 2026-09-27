@@ -241,6 +241,109 @@ class TestSanitize:
         assert protected[0]["tag"] == table
 
 
+class _FakeCellClient:
+    def __init__(self, response="", raises=False):
+        self.response = response
+        self.raises = raises
+        self.calls = []
+
+    def translate(self, text, src, tgt, split_sentences):
+        self.calls.append((text, src, tgt, split_sentences))
+        if self.raises:
+            raise RuntimeError("boom")
+        return self.response
+
+
+class TestTranslateTableCells:
+    """Optional per-row cell translation (valve TRANSLATE_TABLE_CELLS):
+    rows go in one call joined by blank lines (the gateway translates each
+    row as its own segment and rejoins exactly); structure-unsafe rows fall
+    back verbatim, any failure keeps the whole table."""
+
+    def test_rows_translated_structure_kept(self, core):
+        table = (
+            "| Model | BLEU EN |\n"
+            "| --- | --- |\n"
+            "| Base | 27.3 EN |\n"
+            "| 28.4 | 41.8 |"
+        )
+        client = _FakeCellClient(response="| Model | BLEU FA |\n\n| Base | 27.3 FA |")
+        out = core.translate_table_cells(table, client, "en", "fa", True)
+        assert out == (
+            "| Model | BLEU FA |\n| --- | --- |\n| Base | 27.3 FA |\n| 28.4 | 41.8 |"
+        )
+        # One gateway call; the numbers-only row is never sent.
+        assert client.calls == [
+            ("| Model | BLEU EN |\n\n| Base | 27.3 EN |", "en", "fa", True)
+        ]
+
+    def test_row_structure_mangled_falls_back(self, core):
+        table = "| a | b |\n| --- | --- |\n| 1 EN | 2 EN |"
+        client = _FakeCellClient(response="a b merged")
+        assert core.translate_table_cells(table, client, "en", "fa", True) == table
+
+    def test_row_count_mismatch_keeps_table(self, core):
+        table = (
+            "| a | b |\n| --- | --- |\n| 1 EN | 2 EN |\n| 3 EN | 4 EN |"
+        )
+        client = _FakeCellClient(response="| a | b |")
+        assert core.translate_table_cells(table, client, "en", "fa", True) == table
+
+    def test_error_string_keeps_table(self, core):
+        table = "| a | b |\n| --- | --- |\n| 1 EN | 2 EN |"
+        client = _FakeCellClient(response="Gateway Error (500): down")
+        assert core.translate_table_cells(table, client, "en", "fa", True) == table
+
+    def test_exception_keeps_table(self, core):
+        table = "| a | b |\n| --- | --- |\n| 1 EN | 2 EN |"
+        assert (
+            core.translate_table_cells(table, _FakeCellClient(raises=True), "en", "fa", True)
+            == table
+        )
+
+    def test_no_text_rows_never_sent(self, core):
+        table = "| --- | --- |\n| 28.4 | 41.8 |"
+        client = _FakeCellClient()
+        assert core.translate_table_cells(table, client, "en", "fa", True) == table
+        assert client.calls == []
+
+    def test_restore_translates_cells_for_exact_tokens(self, core):
+        table = "| a | b |\n| --- | --- |\n| 1 EN | 2 EN |"
+        _, protected = core.sanitize_document("doc\n\n" + table)
+        client = _FakeCellClient(response="| a | b |\n\n| ۱ | ۲ |")
+        out = core.restore_protected(
+            "دستاور\n[[TBL:1]]",
+            protected,
+            client=client, src="en", tgt="fa", translate_cells=True,
+        )
+        assert out == "دستاور\n| a | b |\n| --- | --- |\n| ۱ | ۲ |"
+        assert client.calls == [("| a | b |\n\n| 1 EN | 2 EN |", "en", "fa", True)]
+
+    def test_localized_token_falls_back_verbatim(self, core):
+        table = "| a | b |\n| --- | --- |\n| 1 EN | 2 EN |"
+        _, protected = core.sanitize_document(table)
+        client = _FakeCellClient(response="| x | y |")
+        out = core.restore_protected(
+            "[[ جدول : 1 ]]",
+            protected,
+            client=client, src="en", tgt="fa", translate_cells=True,
+        )
+        assert out == table
+        assert client.calls == []
+
+    def test_images_never_cell_translated(self, core):
+        t = "![i](http://x/1.png)\n\ntext"
+        _, protected = core.sanitize_document(t)
+        client = _FakeCellClient(response="x")
+        out = core.restore_protected(
+            "[[IMG:1]] متن",
+            protected,
+            client=client, src="en", tgt="fa", translate_cells=True,
+        )
+        assert out == "![i](http://x/1.png) متن"
+        assert client.calls == []
+
+
 class TestResolveFromMessages:
     def test_system_prompt_never_a_source(self, core):
         messages = [
