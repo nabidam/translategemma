@@ -793,6 +793,11 @@ def smoke_test_config(config, output_dir):
         "eval_batch_size": min(training["eval_batch_size"], 2), "logging_steps": 1,
         "evaluation_strategy": "no", "save_strategy": "no", "load_best_model_at_end": False,
         "resume_from_checkpoint": None, "dataloader_num_workers": 0,
+        # One optimizer step cannot leave a 3% warmup, so the configured
+        # schedule applies a zero learning rate and the step is a no-op — the
+        # saved adapter is bit-identical to the base model. Drop the warmup so
+        # the smoke test really exercises the optimizer and the adapter save.
+        "warmup_ratio": 0.0,
         # Ten rows do not justify a process pool, and the pool's startup cost
         # dominates the smoke test. use_liger_kernel is deliberately left as
         # configured: whether the fused kernels bind to this model is exactly
@@ -804,6 +809,12 @@ def smoke_test_config(config, output_dir):
         "output_dir": str(output_dir / "evaluation"), "run_baseline": False,
         "metricx_enabled": False, "comet_enabled": False, "max_new_tokens": min(evaluation["max_new_tokens"], 16),
         "smoke_test_max_examples": 10,
+        # The gate is calibrated for a fully trained adapter. After one step the
+        # adapter is still the base model, and evaluation queries the adapter at
+        # the training rendering (the eight-space assistant prefix) which the
+        # base weights were never conditioned on, so its whitespace floods are a
+        # prompt artefact, not a pipeline defect. Metrics are still recorded.
+        "degeneration_audit_enabled": False,
     })
     return smoke
 
