@@ -31,7 +31,11 @@ from rich.progress import (
 from rich.table import Table
 
 from degeneration import audit_outputs
-from language_pairs import resolve_language_pair
+from language_pairs import (
+    audit_language_rows,
+    log_language_audit,
+    resolve_language_pair,
+)
 from translation_benchmark.metrics import METRIC_DIRECTIONS, score_transparent_metrics
 from logging_utils import console, logger, setup_logging, log_config_summary, load_config
 from prompting import (
@@ -555,6 +559,47 @@ def evaluate_comet(sources, hypotheses, references, config, prefix="", force=Fal
     return scores, system_score
 
 
+def _summarize_by_direction(results, config):
+    """Split the corpus metrics by resolved (source, target) language pair.
+
+    A blended corpus score hides a regression in one direction of a mixed run,
+    so every metric the global summary reports is also reported per pair. The
+    keys are ``"src->tgt"`` and the shape mirrors ``summary.json`` where the
+    metric is per-row (MetricX, COMET, transparent metrics); rates are 0..1.
+    """
+    data_cfg = config["data"]
+    directions = {}
+    for (source_lang, target_lang), frame in results.groupby(
+        ["resolved_src_lang", "resolved_tgt_lang"], sort=True
+    ):
+        audit = audit_outputs(
+            frame["generated_farsi"], frame[data_cfg["target_column"]]
+        )
+        entry = {
+            "examples": int(len(frame)),
+            "clean_rate": audit["clean_rate"],
+            "clean_rows": audit["clean_rows"],
+        }
+        if "metricx_score" in frame.columns:
+            entry["metricx_mean_lower_is_better"] = float(frame["metricx_score"].mean())
+        if "comet_score" in frame.columns:
+            entry["comet_system_score_higher_is_better"] = float(frame["comet_score"].mean())
+        transparent = {}
+        for name in TRANSPARENT_METRICS:
+            if name not in frame.columns:
+                continue
+            values = frame[name]
+            transparent[name] = {
+                "mean": float(values.mean()),
+                "direction": METRIC_DIRECTIONS[name],
+                "scored_rows": int(values.notna().sum()),
+            }
+        if transparent:
+            entry["transparent"] = transparent
+        directions[f"{source_lang}->{target_lang}"] = entry
+    return directions
+
+
 def _write_human_review_sample(results, config, output_dir, prefix):
     data_cfg, eval_cfg = config["data"], config["evaluation"]
     domain_column = data_cfg["domain_column"]
@@ -583,8 +628,24 @@ def _run_one(config, adapter_path, prefix, force=False):
         test_df = test_df.head(max_examples).copy()
         if is_main:
             logger.info("Limiting evaluation to %s examples for smoke test.", len(test_df))
+    language_audit = audit_language_rows(
+        ((index + 1, record) for index, record in enumerate(test_df.to_dict("records"))),
+        data_cfg,
+        path=data_cfg["test_dataset_path"],
+    )
+    if is_main:
+        log_language_audit(language_audit, logger, data_cfg["test_dataset_path"])
     sources, references = test_df[data_cfg["source_column"]].tolist(), test_df[data_cfg["target_column"]].tolist()
     results = test_df.copy()
+    # Keep the resolved pair on every row so the detailed CSV and the
+    # per-direction summary stay meaningful when the raw lang columns are
+    # absent and the config fallback supplied the pair.
+    resolved_pairs = [
+        resolve_language_pair(record, data_cfg)
+        for record in results.to_dict("records")
+    ]
+    results["resolved_src_lang"] = [source for source, _ in resolved_pairs]
+    results["resolved_tgt_lang"] = [target for _, target in resolved_pairs]
     results["generated_farsi"] = generate_translations(test_df, config, adapter_path, prefix=prefix, force=force)
     summary = {"label": prefix, "examples": len(results), "adapter_path": adapter_path}
     if eval_cfg.get("degeneration_audit_enabled", True):
@@ -638,12 +699,21 @@ def _run_one(config, adapter_path, prefix, force=False):
     output_dir = Path(eval_cfg["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
     if is_main:
+        summary["per_direction"] = _summarize_by_direction(results, config)
         detailed_path = output_dir / f"{prefix}_{eval_cfg['detailed_filename']}"
         sample_path = output_dir / f"{prefix}_{eval_cfg['human_review_filename']}"
         results.to_csv(detailed_path, index=False)
         logger.info("Detailed results saved to [bold]%s[/bold]", detailed_path)
         _write_human_review_sample(results, config, output_dir, prefix)
         logger.info("Human review sample saved to [bold]%s[/bold]", sample_path)
+        direction_path = output_dir / (
+            f"{prefix}_{eval_cfg.get('direction_summary_filename', 'summary_by_direction.json')}"
+        )
+        direction_path.write_text(
+            json.dumps(summary["per_direction"], indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        logger.info("Per-direction summary saved to [bold]%s[/bold]", direction_path)
     return summary
 
 

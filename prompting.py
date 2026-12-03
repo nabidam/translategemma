@@ -102,6 +102,43 @@ def render_training_prompts(processor, user_messages):
     return [render_training_prompt(processor, message) for message in user_messages]
 
 
+def validate_renderable_language_pairs(processor, pairs):
+    """Render one dummy message per language pair and fail on unsupported codes.
+
+    The chat template owns the list of accepted code strings (including
+    regional variants such as ``en-US``). Hard-coding that list here would rot
+    when the template changes, and a rejected pair otherwise surfaces only as a
+    Jinja error deep inside a multiprocess ``dataset.map``. One render per
+    distinct pair costs milliseconds and names the pair that failed.
+    """
+    for source_lang, target_lang in sorted(pairs):
+        message = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "source_lang_code": source_lang,
+                    "target_lang_code": target_lang,
+                    "text": "Hello.",
+                }
+            ],
+        }
+        try:
+            rendered = processor.apply_chat_template(
+                [message], tokenize=False, add_generation_prompt=False
+            )
+        except Exception as error:  # noqa: BLE001 - template raises many types
+            raise ValueError(
+                "The TranslateGemma chat template rejected language pair "
+                f"{source_lang!r}->{target_lang!r}: {error}"
+            ) from error
+        if not rendered:
+            raise ValueError(
+                "The TranslateGemma chat template rendered an empty prompt for "
+                f"pair {source_lang!r}->{target_lang!r}."
+            )
+
+
 def render_inference_prompts(processor, user_messages, use_training_rendering):
     """Render prompts the way the model under test was actually conditioned.
 

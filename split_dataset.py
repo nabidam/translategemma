@@ -6,8 +6,14 @@ import random
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from language_pairs import DEFAULT_SOURCE_LANG_COLUMN, DEFAULT_TARGET_LANG_COLUMN
-from logging_utils import load_config
+from language_pairs import (
+    DEFAULT_SOURCE_LANG_COLUMN,
+    DEFAULT_TARGET_LANG_COLUMN,
+    audit_jsonl,
+    log_language_audit,
+    resolve_language_pair,
+)
+from logging_utils import load_config, logger
 
 
 def _group_id(value, delimiter):
@@ -78,6 +84,8 @@ def _assign_groups(records, config):
 def create_splits(config):
     data_cfg, split_cfg = config["data"], config["splitting"]
     required = {data_cfg["id_column"], data_cfg["domain_column"], data_cfg["source_column"], data_cfg["target_column"]}
+    language_audit = audit_jsonl(split_cfg["input_dataset_path"], data_cfg)
+    log_language_audit(language_audit, logger, split_cfg["input_dataset_path"])
     original = _load_records(split_cfg["input_dataset_path"], required)
     copy_train_only = split_cfg["validation_ratio"] == 0 and split_cfg["test_ratio"] == 0
     # A zero/zero split request deliberately means "copy input to train". Do not
@@ -100,6 +108,7 @@ def create_splits(config):
         "input_dataset_path": split_cfg["input_dataset_path"], "seed": split_cfg["seed"],
         "mode": "copy_train_only" if copy_train_only else "split",
         "input_rows": len(original), "deduplicated_rows": len(records), "duplicates_removed": len(original) - len(records),
+        "language_fallback_rows": language_audit.fallback_rows,
         "splits": {},
     }
     for name, rows in assignments.items():
@@ -107,10 +116,15 @@ def create_splits(config):
         with path.open("w", encoding="utf-8") as handle:
             for row in rows:
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        directions = Counter(
+            f"{source}->{target}"
+            for source, target in (resolve_language_pair(row, data_cfg) for row in rows)
+        )
         manifest["splits"][name] = {
             "path": str(path), "rows": len(rows),
             "documents": len({_group_id(row[data_cfg["id_column"]], split_cfg["group_id_delimiter"]) for row in rows}),
             "domains": dict(sorted(Counter(row[data_cfg["domain_column"]] for row in rows).items())),
+            "directions": dict(sorted(directions.items())),
         }
     manifest_path = output_dir / split_cfg["manifest_filename"]
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")

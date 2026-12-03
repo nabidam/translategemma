@@ -36,16 +36,41 @@ so one dataset can mix directions such as English→Persian and Russian→Persia
 {"id":"2:1","domain":"science","source_text":"Привет","target_text":"سلام","src_lang":"ru","tgt_lang":"fa"}
 ```
 
-Old records without these fields continue to use the config-level pair. The column
-names can be changed with `data.source_lang_column` and `data.target_lang_column`.
-Codes must be supported by TranslateGemma's
+Old records without these fields continue to use the config-level pair
+(`data.allow_config_language_fallback: true`, the default). Every run audits the
+rows and logs a warning with the first offending line numbers when the fallback
+is used, so a mixed corpus cannot silently train rows in the wrong direction.
+Set `data.allow_config_language_fallback: false` to require both codes on every
+row; the run and `split_dataset.py` then fail with `path:line` before
+tokenization. Mixed corpora should use the strict setting.
+
+Before a run, validate without loading a model:
+
+```bash
+python scripts/validate_sft_data.py --config config.yaml --fail-on-fallback
+```
+
+The column names can be changed with `data.source_lang_column` and
+`data.target_lang_column`. Codes must be supported by TranslateGemma's
 [chat template](https://huggingface.co/google/translategemma-27b-it/blob/main/chat_template.jinja),
 which accepts its listed codes and supported regional variants such as `en-US`.
+Training renders one dummy message per distinct pair before tokenizing, so an
+unsupported code fails immediately with the pair name.
 
 ## Reproducible workflow
 
 ```bash
 # 1. Validate, de-duplicate, and create document-level train/validation/test splits.
+#    Optional: equalize or reweight directions before splitting. Omit --ratios
+#    for equal row counts per direction; --allow-upsample repeats the smaller
+#    corpus (row-level sampling: documents may end up partially represented).
+#    Point splitting.input_dataset_path at the balanced file.
+python scripts/balance_directions.py --input en_fa.jsonl ru_fa.jsonl \
+  --output data/mixed.jsonl --ratios "en->fa=2,ru->fa=1" --allow-upsample
+#    Add --fail-on-fallback (or set data.allow_config_language_fallback: false)
+#    to require src_lang/tgt_lang on every row.
+python scripts/validate_sft_data.py --config config.yaml \
+  --dataset data/mixed.jsonl --fail-on-fallback
 python split_dataset.py --config config.yaml
 
 # 2. Measure the tokenized length distribution before committing to a
@@ -271,12 +296,22 @@ The checked-in production configuration uses `flash_attention_3` because
 boundary-safe BFD packing depends on its padding-free attention path. CUDA 12.8
 is recommended. Use an unpacked configuration before switching back to `sdpa`.
 
+`prepare_data.py` writes `source_text`/`target_text` plus `src_lang`/`tgt_lang`.
+Convert each direction separately and concatenate; old `english`/`farsi` output
+is available with `--legacy-column-names`.
+
 To convert a held-out CSV with `id`, `domain`, `en`, and `fa` columns directly to the
 configured test location, without creating DPO data:
 
 ```bash
 python prepare_data.py --input_csv path/to/test.csv \
   --sft_output data/splits/test.jsonl --skip_dpo
+
+# A second direction into the same corpus (stamps ru->fa and prevents id clashes).
+python prepare_data.py --input_csv path/to/ru_fa.csv \
+  --source-column ru --target-column fa --source-lang ru --target-lang fa \
+  --id-prefix ru --sft-output data/ru_fa.jsonl --skip_dpo
+cat data/en_fa.jsonl data/ru_fa.jsonl > data/mixed.jsonl
 ```
 
 For train-only runs set both split ratios to `0`, set

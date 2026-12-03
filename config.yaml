@@ -36,6 +36,11 @@ data:
   # different direction; absent fields fall back to source_lang/target_lang.
   source_lang_column: "src_lang"
   target_lang_column: "tgt_lang"
+  # True keeps legacy single-pair corpora working without language columns, but
+  # every run logs how many rows used the fallback (with the first file lines).
+  # Set false to require both codes on every row: the run fails before
+  # tokenization with the offending path:line. Mixed corpora should use false.
+  allow_config_language_fallback: true
   source_column: "source_text"
   target_column: "target_text"
   # Optional DPO response column names; defaults remain compatible with old data.
@@ -195,6 +200,9 @@ evaluation:
   baseline_prefix: "base"
   detailed_filename: "detailed_scores.csv"
   summary_filename: "summary.json"
+  # Per-direction block is also written as <prefix>_<this file> so a mixed
+  # en->fa / ru->fa run can read one direction without parsing the full summary.
+  direction_summary_filename: "summary_by_direction.json"
   human_review_filename: "human_review_sample.csv"
   human_review_seed: 42
   eval_batch_size: 8 # GPU batch size for batched evaluation generation

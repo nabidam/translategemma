@@ -33,6 +33,8 @@ from canary_config import canary_run_config
 from language_pairs import (
     DEFAULT_SOURCE_LANG_COLUMN,
     DEFAULT_TARGET_LANG_COLUMN,
+    audit_jsonl,
+    log_language_audit,
     resolve_language_pair,
 )
 from logging_utils import logger, setup_logging, log_config_summary, load_config
@@ -41,13 +43,14 @@ from model_loading import (
     make_deterministic_generation_config,
     resolve_dtype,
 )
-from prompting import render_training_prompt
+from prompting import render_training_prompt, validate_renderable_language_pairs
 
 from accelerate import Accelerator, PartialState
 
 
-# 3: over-length examples are dropped rather than trained without a stop token.
-PREPARED_CACHE_VERSION = 3
+# 4: language rows are audited before tokenization; bumping prevents a cache
+# built under an older (silent-fallback) contract from being reused unnoticed.
+PREPARED_CACHE_VERSION = 4
 
 
 class RichLoggingCallback(TrainerCallback):
@@ -221,6 +224,9 @@ def limit_dataset(dataset, max_examples, split_name, selection_seed=None):
 
 def load_sft_split(path, config, split_name, max_examples=None, selection_seed=None):
     data_cfg = config["data"]
+    # Validate the language contract on the file itself so errors carry
+    # path:line. This runs before the tokenizer, the template, and the cache.
+    log_language_audit(audit_jsonl(path, data_cfg), logger, path)
     dataset = load_dataset("json", data_files=path, split="train")
     required = {data_cfg["source_column"], data_cfg["target_column"]}
     missing = required - set(dataset.column_names)
@@ -239,6 +245,17 @@ def tokenize_sft_dataset(dataset, processor, config, split_name):
     tokenizer = processor.tokenizer
     tokenizer.truncation_side = train_cfg["truncation_side"]
     max_length = train_cfg["max_length"]
+    # One render per distinct pair proves the template accepts every code
+    # before the multiprocess map buries a rejection inside a worker traceback.
+    language_pairs = {
+        resolve_language_pair(example, data_cfg) for example in dataset
+    }
+    validate_renderable_language_pairs(processor, language_pairs)
+    logger.info(
+        "%s language pairs: %s",
+        split_name,
+        ", ".join(f"{source}->{target}" for source, target in sorted(language_pairs)),
+    )
 
     def tokenize_example(example):
         source_lang, target_lang = resolve_language_pair(example, data_cfg)
@@ -666,6 +683,9 @@ def run_sft(model, processor, config, max_examples=None, max_steps=None, prepare
 
 def run_dpo(model, processor, config, max_examples=None, max_steps=None):
     data_cfg, model_cfg = config["data"], config["model"]
+    dpo_audit = audit_jsonl(data_cfg["dpo_train_dataset_path"], data_cfg)
+    log_language_audit(dpo_audit, logger, data_cfg["dpo_train_dataset_path"])
+    validate_renderable_language_pairs(processor, dpo_audit.pair_counts)
     dataset = load_dataset("json", data_files=data_cfg["dpo_train_dataset_path"], split="train")
     chosen_column = data_cfg.get("dpo_chosen_column", "farsi_chosen")
     rejected_column = data_cfg.get("dpo_rejected_column", "farsi_rejected")
@@ -715,6 +735,7 @@ def parse_args():
 def validate_dpo_split(path, config, max_examples=None):
     """Load and validate the DPO schema without constructing a trainer."""
     data_cfg = config["data"]
+    log_language_audit(audit_jsonl(path, data_cfg), logger, path)
     dataset = load_dataset("json", data_files=path, split="train")
     required = {
         data_cfg["source_column"],

@@ -124,37 +124,48 @@ OpenWebUI core/deployable tests — run under the system `python3` + pytest.
   `data.train_sft_dataset_path` (same for validation/test); two corpora must
   be concatenated into one JSONL first. A YAML list is not supported:
   `_prepared_cache_path` calls `Path(path)`.
-- **Mixing is size-proportional.** There is no per-direction sample weight,
-  cap, or temperature; a 10:1 en:ru row mix trains at roughly 10:1.
+- **Mixing is size-proportional by default.** A 10:1 en:ru row mix trains at
+  roughly 10:1. `scripts/balance_directions.py` equalizes or reweights before
+  splitting (`--ratios "en->fa=2,ru->fa=1"`, `--target-rows`,
+  `--allow-upsample`). Sampling is row-level, so balance before document
+  splitting if partial documents matter.
 - **Dedup keys on the pair.** `split_dataset.py` dedupes on
   `(src_lang, tgt_lang, source_text)`, so the same sentence in two directions
   survives (see `test_create_splits_does_not_deduplicate_across_language_pairs`).
   Document grouping uses only the part of `id` before the delimiter, not the
   language: independent corpora should use distinct id namespaces, otherwise
-  same-numbered rows are treated as one document.
-- **Silent fallback gotcha.** A missing or blank `src_lang`/`tgt_lang` falls
-  back to `data.source_lang`/`data.target_lang` (default en→fa). Neither
-  training nor `split_dataset.py` requires the language columns, so an
-  incompletely populated mixed corpus trains some rows in the wrong direction
-  without an error. Check the mix before a run.
-- **`prepare_data.py` is en→fa only.** It converts an `id, en, fa, domain`
-  CSV, emits no language columns, and writes `english`/`farsi` keys while
-  `config.yaml` selects `source_text`/`target_text` — point
-  `data.source_column`/`target_column` at the legacy keys or write the mixed
-  JSONL directly in the README shape. A ru→fa corpus needs a custom
-  conversion (or a later code change; not implemented as of 2026-12-03).
-- **Evaluation is blended, not per-direction.** The pair is resolved per row
-  at generation time, but `summary.json` holds one corpus-level score.
-  `detailed_scores.csv` retains `src_lang`/`tgt_lang` beside the
-  (hard-coded) `generated_farsi` column, so per-direction metrics can be
-  computed afterwards; `split_manifest.json` records domains only, not the
-  direction mix (open item in
-  `docs/2026-09-17_finetune_direction_forgetting_analysis.md` §6).
+  same-numbered rows are treated as one document. `prepare_data.py --id-prefix`
+  stamps one.
+- **Fallback is on by default but never silent.** A missing or blank
+  `src_lang`/`tgt_lang` uses `data.source_lang`/`data.target_lang`; the audit
+  logs a WARNING with counts, the fallback pair, and the first file lines.
+  `data.allow_config_language_fallback: false` makes any missing code a hard
+  `path:line` error before tokenization, in training, DPO, evaluation, and
+  `split_dataset.py`. Mixed corpora should use strict mode and
+  `scripts/validate_sft_data.py --fail-on-fallback`.
+- **Pair acceptance is checked against the template.** Before tokenizing,
+  training renders one dummy message per distinct pair; the template (not a
+  hard-coded list) decides whether a code is valid, and a rejection names the
+  pair instead of surfacing inside a `dataset.map` worker.
+- **`prepare_data.py` emits both codes.** Defaults match `config.yaml`
+  (`source_text`/`target_text` + `src_lang`/`tgt_lang`); `--source-column`,
+  `--target-column`, `--source-lang`, `--target-lang` convert another
+  direction, `--id-prefix` avoids id collisions, and `--legacy-column-names`
+  reproduces old `english`/`farsi` output.
+- **Evaluation reports per direction.** `summary.json` keeps the blended
+  corpus score and adds a `per_direction` block keyed `src->tgt`;
+  `<prefix>_summary_by_direction.json` holds the same block alone.
+  `detailed_scores.csv` gains `resolved_src_lang`/`resolved_tgt_lang` (the
+  raw columns may be absent when the fallback supplied the pair) beside the
+  hard-coded `generated_farsi`. `split_manifest.json` now records
+  `directions` per split and `language_fallback_rows`.
 - **Verified on this dev box (2026-12-03, no HF/torch):**
-  `tests/test_language_pairs.py` + `tests/test_split_dataset.py` pass (7), and
-  `split_dataset.create_splits` on a synthetic 60 en→fa / 40 ru→fa corpus put
-  both pairs in train/validation/test. `train.py --dry-run` is **not**
-  runnable here: it calls `AutoProcessor.from_pretrained` before
+  `tests/test_language_pairs.py`, `tests/test_split_dataset.py`,
+  `tests/test_data_scripts.py` — 18 passed. `split_dataset.create_splits` on a
+  synthetic 60 en→fa / 40 ru→fa corpus keeps both pairs in every split;
+  `prepare_data.py` + `scripts/validate_sft_data.py` + `scripts/balance_directions.py`
+  were exercised end-to-end on temp CSVs/JSONL. `train.py --dry-run` is
+  **not** runnable here: it calls `AutoProcessor.from_pretrained` before
   tokenization, so it needs transformers.
 
 ## OpenWebUI integration (scripts/)
