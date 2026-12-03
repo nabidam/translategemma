@@ -104,6 +104,59 @@
 `test_lora_configuration.py::test_every_lora_constructor_uses_configured_exclusions`
 fails on a clean tree — pre-existing.)
 
+The venv lives under `/tmp` and is not persistent. If it was cleared, the full
+suite cannot run on this dev box (torch/transformers/datasets are deliberately
+not installed here). Light modules — `language_pairs`, `split_dataset`,
+`tests/test_language_pairs.py`, `tests/test_split_dataset.py`, and the
+OpenWebUI core/deployable tests — run under the system `python3` + pytest.
+
+## Multi-direction / mixed-language SFT data
+
+- **Supported per row.** Every SFT/DPO row may carry `src_lang`/`tgt_lang`
+  (names from `data.source_lang_column` / `data.target_lang_column`), so one
+  JSONL can mix directions such as en→fa and ru→fa. Resolution is centralised
+  in `language_pairs.resolve_language_pair` and used by
+  `train.py` (`tokenize_sft_dataset`, `format_dpo`),
+  `evaluate_translations.py`, `scripts/analyze_token_lengths.py`, and
+  `split_dataset.py`. Contract/user-facing summary: `README.md` §Data
+  contract.
+- **One file per split.** `train.py` takes a single
+  `data.train_sft_dataset_path` (same for validation/test); two corpora must
+  be concatenated into one JSONL first. A YAML list is not supported:
+  `_prepared_cache_path` calls `Path(path)`.
+- **Mixing is size-proportional.** There is no per-direction sample weight,
+  cap, or temperature; a 10:1 en:ru row mix trains at roughly 10:1.
+- **Dedup keys on the pair.** `split_dataset.py` dedupes on
+  `(src_lang, tgt_lang, source_text)`, so the same sentence in two directions
+  survives (see `test_create_splits_does_not_deduplicate_across_language_pairs`).
+  Document grouping uses only the part of `id` before the delimiter, not the
+  language: independent corpora should use distinct id namespaces, otherwise
+  same-numbered rows are treated as one document.
+- **Silent fallback gotcha.** A missing or blank `src_lang`/`tgt_lang` falls
+  back to `data.source_lang`/`data.target_lang` (default en→fa). Neither
+  training nor `split_dataset.py` requires the language columns, so an
+  incompletely populated mixed corpus trains some rows in the wrong direction
+  without an error. Check the mix before a run.
+- **`prepare_data.py` is en→fa only.** It converts an `id, en, fa, domain`
+  CSV, emits no language columns, and writes `english`/`farsi` keys while
+  `config.yaml` selects `source_text`/`target_text` — point
+  `data.source_column`/`target_column` at the legacy keys or write the mixed
+  JSONL directly in the README shape. A ru→fa corpus needs a custom
+  conversion (or a later code change; not implemented as of 2026-12-03).
+- **Evaluation is blended, not per-direction.** The pair is resolved per row
+  at generation time, but `summary.json` holds one corpus-level score.
+  `detailed_scores.csv` retains `src_lang`/`tgt_lang` beside the
+  (hard-coded) `generated_farsi` column, so per-direction metrics can be
+  computed afterwards; `split_manifest.json` records domains only, not the
+  direction mix (open item in
+  `docs/2026-09-17_finetune_direction_forgetting_analysis.md` §6).
+- **Verified on this dev box (2026-12-03, no HF/torch):**
+  `tests/test_language_pairs.py` + `tests/test_split_dataset.py` pass (7), and
+  `split_dataset.create_splits` on a synthetic 60 en→fa / 40 ru→fa corpus put
+  both pairs in train/validation/test. `train.py --dry-run` is **not**
+  runnable here: it calls `AutoProcessor.from_pretrained` before
+  tokenization, so it needs transformers.
+
 ## OpenWebUI integration (scripts/)
 
 - `scripts/translation_core.py` is the canonical shared core;
