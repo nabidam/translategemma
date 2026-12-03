@@ -80,6 +80,16 @@ resolve_language_pair`) exist in the pipeline but are **never emitted** by
 `prepare_data.py`/`split_dataset.py`, so every training row is rendered as
 en→fa.
 
+> **Update 2026-12-03.** This gap is closed: `prepare_data.py` stamps
+> `src_lang`/`tgt_lang` (canonical columns, per-direction flags,
+> `--id-prefix`, `--legacy-column-names`), and every consumer audits the rows
+> before tokenization. The config fallback is still enabled by default but is
+> logged with counts and `path:line`; `allow_config_language_fallback: false`
+> makes a missing code fatal. The splitter dedups on
+> `(src_lang, tgt_lang, source)`, records `directions` in the manifest, and
+> evaluation writes per-direction metrics. The observations below describe
+> the 2026-09 corpus and remain historically accurate.
+
 Training: LoRA r=16 / alpha=32 / dropout 0.05 on all linear projections
 (q/k/v/o/gate/up/down), 3 epochs, lr 2e-4, bf16, BFD packing, on top of
 `google/translategemma-12b-it` (the deployed merged checkpoint is the 27b
@@ -233,7 +243,8 @@ search, not a fix.
    `src_lang=fa`, `tgt_lang=en`) — `resolve_language_pair` already supports
    per-row codes, so only `prepare_data.py`/`split_dataset.py` need to emit
    the lang columns. Dedup must key on (source, target) pairs, not source
-   alone, once mirrors exist.
+   alone, once mirrors exist. *(Implemented 2026-12-03: converter stamps the
+   codes; the splitter dedups on the pair and records the direction mix.)*
 2. **Cross-lingual replay / alignment mix.** Mix a slice (commonly 10–30%)
    of the base model's native pairs — e.g. a WMT24++-style or FLORES-200
    sample across the active languages, rendered through the same template —
@@ -368,12 +379,15 @@ hand-assumed, and `/model-info` can expose it.
 
 ## 6. Small data-hygiene asserts (while touching the pipeline)
 
-- No rows with `src == tgt`.
-- Non-blank lang codes per row (already enforced by `resolve_language_pair`).
-- Dedup on (source, target) text pair once mirror rows exist
-  (`split_dataset.py` currently dedups by source only).
+- No rows with `src == tgt` (still not asserted; add it to the validator).
+- Non-blank lang codes per row — done 2026-12-03 (`language_pairs` audit +
+  `scripts/validate_sft_data.py`); the fallback is logged, and strict mode
+  makes missing codes fatal.
+- Dedup on (source, target) text pair once mirror rows exist — done
+  2026-12-03 (`split_dataset.py` keys on `(src_lang, tgt_lang, source)`).
 - Record the direction mix of the corpus in `split_manifest.json` so a
-  future single-direction corpus is visible at a glance.
+  future single-direction corpus is visible at a glance — done 2026-12-03
+  (`directions` per split + `language_fallback_rows`).
 
 ## 7. Corrections to earlier statements in this session
 

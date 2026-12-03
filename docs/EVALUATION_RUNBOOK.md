@@ -190,8 +190,13 @@ whose source contains no number, acronym, or formula. Their mean is over that
 subset, and the column makes the denominator explicit.
 
 Files written to `evaluation/`: `summary.json`,
-`<prefix>_detailed_scores.csv`, `<prefix>_human_review_sample.csv`. Render the
-HTML review page from them with `report_evaluation.py`.
+`<prefix>_detailed_scores.csv`, `<prefix>_human_review_sample.csv`,
+`<prefix>_summary_by_direction.json`. The last file is also embedded as the
+`per_direction` block in `summary.json`; each row keeps
+`resolved_src_lang`/`resolved_tgt_lang` so a mixed en→fa / ru→fa test split can
+be read per direction even when the raw language columns are absent (config
+fallback). Render the HTML review page from the corpus files with
+`report_evaluation.py`; the per-direction file is not yet rendered there.
 
 ## Disabling the metrics
 

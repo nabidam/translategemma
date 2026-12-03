@@ -37,9 +37,10 @@ so one dataset can mix directions such as English→Persian and Russian→Persia
 ```
 
 Old records without these fields continue to use the config-level pair
-(`data.allow_config_language_fallback: true`, the default). Every run audits the
-rows and logs a warning with the first offending line numbers when the fallback
-is used, so a mixed corpus cannot silently train rows in the wrong direction.
+(`data.allow_config_language_fallback: true`, the default). Training, DPO,
+evaluation, and `split_dataset.py` audit the rows and log a warning with the
+first offending line numbers when the fallback is used, so a mixed corpus
+cannot silently train rows in the wrong direction.
 Set `data.allow_config_language_fallback: false` to require both codes on every
 row; the run and `split_dataset.py` then fail with `path:line` before
 tokenization. Mixed corpora should use the strict setting.
@@ -321,8 +322,9 @@ For train-only runs set both split ratios to `0`, set
 The trainer evaluates validation loss and checkpoints every configured interval. It
 restores the best validation checkpoint before writing the final adapter. The held-out
 test split is never used during training; after training, the evaluator optionally
-compares the base model and adapter with deterministic decoding, COMET, MetricX, and a
-per-domain human-review CSV sample. Evaluation includes live Rich progress indicators
+compares the base model and adapter with deterministic decoding, COMET, MetricX, a
+per-domain human-review CSV sample, and a per-direction breakdown
+(`per_direction` in `summary.json` plus `<prefix>_summary_by_direction.json`). Evaluation includes live Rich progress indicators
 and writes line-flushed cache files (`.cache_*_hypotheses.jsonl`) to make generation and
 metric scoring crash-proof and instantly resumable.
 
