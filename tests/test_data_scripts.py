@@ -75,6 +75,22 @@ def test_validate_report_flags_blank_text(tmp_path):
     assert report["ok"] is False
 
 
+def test_validate_report_does_not_fail_on_missing_metadata_columns(tmp_path):
+    path = _write(
+        tmp_path / "nometa.jsonl",
+        [{"source": "a", "target": "ا", "src_lang": "en", "tgt_lang": "fa"}],
+    )
+
+    report = validate_sft_data.build_report(_config(), path)
+
+    assert report["schema"]["missing_columns"] == []
+    assert report["schema"]["missing_metadata_columns"] == [
+        {"line": 1, "column": "id"},
+        {"line": 1, "column": "domain"},
+    ]
+    assert report["ok"] is True
+
+
 def test_balance_equal_weights_uses_smallest_group(tmp_path):
     path = _write(
         tmp_path / "mixed.jsonl",

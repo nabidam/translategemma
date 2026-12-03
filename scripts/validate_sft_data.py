@@ -1,9 +1,11 @@
 """Validate an SFT JSONL corpus without transformers, torch, or a GPU.
 
-Checks the schema train.py requires (id/domain/source/target columns), that
-every row's language codes are usable, and reports the direction mix. This is
-the dev-box preflight: ``train.py --dry-run`` loads the tokenizer and therefore
-cannot run here.
+Checks the schema train.py requires (source/target columns), that every row's
+language codes are usable, and reports the direction mix. Metadata columns
+(``id``/``domain``) are reported when absent but are not fatal: tokenization
+never reads them, while ``split_dataset.py`` groups by ``id`` and the test-split
+preflight reads ``domain``. This is the dev-box preflight: ``train.py --dry-run``
+loads the tokenizer and therefore cannot run here.
 
     python scripts/validate_sft_data.py --config config.yaml
     python scripts/validate_sft_data.py --config config.yaml \
@@ -51,14 +53,21 @@ def _iter_jsonl(path):
 
 
 def check_required_text_columns(path, data_cfg, max_reported=10):
-    """Return schema findings for the text columns train.py reads."""
-    required = [
-        data_cfg["id_column"],
-        data_cfg["domain_column"],
-        data_cfg["source_column"],
-        data_cfg["target_column"],
-    ]
-    findings = {"rows": 0, "missing_columns": [], "blank_values": []}
+    """Return schema findings for the text columns train.py reads.
+
+    ``source_column``/``target_column`` are the only columns tokenization
+    requires. ``id``/``domain`` are reported as metadata findings: the splitter
+    groups documents by ``id`` and the evaluation preflight reads ``domain``,
+    but a corpus that already has its splits can omit both.
+    """
+    required = [data_cfg["source_column"], data_cfg["target_column"]]
+    metadata = [data_cfg["id_column"], data_cfg["domain_column"]]
+    findings = {
+        "rows": 0,
+        "missing_columns": [],
+        "blank_values": [],
+        "missing_metadata_columns": [],
+    }
     for line_number, record in _iter_jsonl(path):
         findings["rows"] += 1
         for column in required:
@@ -71,6 +80,11 @@ def check_required_text_columns(path, data_cfg, max_reported=10):
                     findings["blank_values"].append(
                         {"line": line_number, "column": column}
                     )
+        for column in metadata:
+            if column not in record and len(findings["missing_metadata_columns"]) < max_reported:
+                findings["missing_metadata_columns"].append(
+                    {"line": line_number, "column": column}
+                )
     return findings
 
 
@@ -146,6 +160,13 @@ def _print_human(report):
         print(f"ERROR: {len(schema['missing_columns'])} missing column value(s), e.g. {schema['missing_columns'][:5]}")
     if schema["blank_values"]:
         print(f"ERROR: blank required value(s), e.g. {schema['blank_values'][:5]}")
+    if schema["missing_metadata_columns"]:
+        columns = sorted({entry["column"] for entry in schema["missing_metadata_columns"]})
+        print(
+            f"NOTE: rows lack metadata column(s) {columns}. Training reads only "
+            "the source and target text columns, but split_dataset.py groups by "
+            "the id column and the test-split preflight reads the domain column."
+        )
     if report["ok"]:
         print("OK")
     elif not schema["missing_columns"] and not schema["blank_values"]:
