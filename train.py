@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+import gc
 import hashlib
 import importlib.metadata
 import inspect
@@ -838,6 +839,11 @@ def run_pipeline(config, max_examples=None, max_steps=None):
     state = PartialState()
     if state.is_main_process and config["evaluation"]["run_after_training"]:
         del model, processor
+        # The Trainer holds the model through a reference cycle, so dropping
+        # the local reference is not enough: on 27B the ~54 GiB of weights stay
+        # resident, the evaluation stage loads a second copy, and a 140 GiB
+        # H200 raises CUDA OOM. 12B only survived because two copies fit.
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         from evaluate_translations import run_evaluation
