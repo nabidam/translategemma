@@ -17,7 +17,7 @@ from pathlib import Path
 
 import torch
 from datasets import load_dataset, load_from_disk
-from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
 from transformers import (
     AutoModelForCausalLM,
     AutoProcessor,
@@ -31,6 +31,11 @@ from trl import DPOTrainer, pack_dataset
 from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
 
 from canary_config import canary_run_config
+from checkpoint_utils import (
+    checkpoint_has_adapter,
+    copy_adapter_artifacts,
+    find_best_checkpoint,
+)
 from language_pairs import (
     DEFAULT_SOURCE_LANG_COLUMN,
     DEFAULT_TARGET_LANG_COLUMN,
@@ -132,6 +137,56 @@ class GracefulStopCallback(TrainerCallback):
                 "Training stopped early by request at step %s of %s (epoch %.4f).",
                 state.global_step, state.max_steps, state.epoch or 0.0,
             )
+
+
+class BestAdapterTrainer(Trainer):
+    """Load the best PEFT adapter without depending on a live CUDA copy.
+
+    Transformers calls `PeftModel.load_adapter` without a device, so PEFT asks
+    safetensors to read the adapter straight into GPU memory. On the
+    2026-12-08 12B run that final copy failed on every rank with
+
+        CUDA error: CUDA-capable device(s) is/are busy or unavailable
+
+    after the last training step, which aborted the pipeline before
+    `sft_final` existed. Reading the adapter on CPU lets `load_state_dict`
+    copy the weights to the model's device one tensor at a time. If even that
+    fails, the trainer records the failure and `run_sft` writes the artifact
+    straight from the checkpoint directory instead of losing the run.
+    """
+
+    best_adapter_loaded = False
+
+    def _load_best_model(self):
+        checkpoint = self.state.best_model_checkpoint
+        if checkpoint is None:
+            return
+        model = self.model
+        if isinstance(model, PeftModel) and checkpoint_has_adapter(checkpoint):
+            if hasattr(model, "active_adapters"):
+                active_adapter = model.active_adapters[0]
+                if len(model.active_adapters) > 1:
+                    logger.warning(
+                        "Multiple active adapters; loading only %s", active_adapter
+                    )
+            else:
+                active_adapter = model.active_adapter
+            try:
+                model.load_adapter(checkpoint, active_adapter, torch_device="cpu")
+            except RuntimeError as exc:
+                if "busy or unavailable" not in str(exc):
+                    raise
+                logger.error(
+                    "Could not copy the best adapter %s onto the model (%s); "
+                    "sft_final will be written from the checkpoint files.",
+                    checkpoint,
+                    exc,
+                )
+                return
+            self.best_adapter_loaded = True
+            logger.info("Loaded best adapter from %s (CPU read).", checkpoint)
+            return
+        super()._load_best_model()
 
 
 class TranslationDataCollator:
@@ -668,18 +723,66 @@ def run_sft(model, processor, config, max_examples=None, max_steps=None, prepare
         split_sizes["validation"] = len(validation_data)
     write_run_metadata(config, split_sizes)
     args = make_training_arguments(config, Path(model_cfg["output_dir"]) / model_cfg["sft_checkpoint_subdir"], config["training"]["learning_rate"], config["training"]["epochs"], validation_data is not None, max_steps, group_by_length=config["training"]["group_by_length"])
-    trainer = Trainer(model=model, args=args, train_dataset=train_data, eval_dataset=validation_data,
+    trainer = BestAdapterTrainer(model=model, args=args, train_dataset=train_data, eval_dataset=validation_data,
                       data_collator=make_sft_data_collator(processor, config),
                       callbacks=[RichLoggingCallback(), make_graceful_stop_callback(config)])
     trainer.train(resume_from_checkpoint=config["training"]["resume_from_checkpoint"])
     save_path = Path(model_cfg["output_dir"]) / model_cfg["sft_final_subdir"]
-    trainer.save_model(save_path)
+    best_checkpoint = trainer.state.best_model_checkpoint
     state = PartialState()
     if state.is_main_process:
+        # Copying the best checkpoint is both exact and GPU-free. `save_model`
+        # would read the in-memory weights back from the GPU, which is what
+        # failed on 2026-12-08 even though the checkpoint on disk was complete.
+        if config["training"]["load_best_model_at_end"] and best_checkpoint and checkpoint_has_adapter(best_checkpoint):
+            copied = copy_adapter_artifacts(best_checkpoint, save_path)
+            logger.info(
+                "SFT final adapter copied from best checkpoint %s (%s).",
+                best_checkpoint,
+                ", ".join(copied),
+            )
+        else:
+            trainer.save_model(save_path)
         processor.save_pretrained(save_path)
         logger.info("Best SFT adapter saved to %s", save_path)
     state.wait_for_everyone()
+    if config["training"]["run_dpo"] and config["training"]["load_best_model_at_end"] and best_checkpoint and not trainer.best_adapter_loaded:
+        raise RuntimeError(
+            "The best SFT adapter could not be loaded into the model; refusing to "
+            f"start DPO from the final-step adapter. sft_final was written from {best_checkpoint}."
+        )
     return model, str(save_path)
+
+
+def finalize_sft(config, checkpoint=None):
+    """Recover `<output_dir>/<sft_final_subdir>` from a saved checkpoint.
+
+    Training can finish all steps and still abort during the end-of-training
+    best-model load, leaving only `checkpoint-*` directories. This writes the
+    same adapter/processor artifact `run_sft` would have written, without
+    loading the base model or touching the GPU.
+    """
+    model_cfg, train_cfg = config["model"], config["training"]
+    checkpoint_dir = (
+        Path(checkpoint)
+        if checkpoint
+        else find_best_checkpoint(
+            Path(model_cfg["output_dir"]) / model_cfg["sft_checkpoint_subdir"],
+            metric=train_cfg["metric_for_best_model"],
+            greater_is_better=train_cfg["greater_is_better"],
+        )
+    )
+    save_path = Path(model_cfg["output_dir"]) / model_cfg["sft_final_subdir"]
+    copied = copy_adapter_artifacts(checkpoint_dir, save_path)
+    processor = setup_processor(config)
+    processor.save_pretrained(save_path)
+    logger.info(
+        "SFT final adapter recovered from %s to %s (%s).",
+        checkpoint_dir,
+        save_path,
+        ", ".join(copied),
+    )
+    return str(save_path)
 
 
 def run_dpo(model, processor, config, max_examples=None, max_steps=None):
@@ -730,7 +833,12 @@ def parse_args():
     modes.add_argument("--dry-run", action="store_true", help="Validate enabled data and tokenization without loading the model or writing outputs.")
     modes.add_argument("--smoke-test", action="store_true", help="Run enabled stages with at most 10 examples and one training step in a temporary directory.")
     modes.add_argument("--canary", action="store_true", help="Run the configured training loop on the smaller canary dataset subset.")
-    return parser.parse_args()
+    modes.add_argument("--finalize-sft", action="store_true", help="Write sft_final from the best saved SFT checkpoint without retraining (recovery after an interrupted end-of-training save).")
+    parser.add_argument("--checkpoint", help="Explicit checkpoint-* directory for --finalize-sft; defaults to the best evaluated SFT checkpoint.")
+    args = parser.parse_args()
+    if args.checkpoint and not args.finalize_sft:
+        parser.error("--checkpoint requires --finalize-sft")
+    return args
 
 
 def validate_dpo_split(path, config, max_examples=None):
@@ -867,6 +975,8 @@ if __name__ == "__main__":
                 smoke_config = smoke_test_config(config, Path(temp_dir))
                 logger.info("Smoke test: at most 10 rows per split, one training step, temporary outputs in %s", temp_dir)
                 run_pipeline(smoke_config, max_examples=10, max_steps=1)
+        elif args.finalize_sft:
+            finalize_sft(config, args.checkpoint)
         elif args.canary:
             canary_config, max_examples, max_steps = canary_run_config(config)
             logger.info(

@@ -386,6 +386,20 @@ to the DPO trainer. With `resume_from_checkpoint: true`, each enabled stage sear
 its own checkpoint directory, but a stage with no checkpoint will fail rather than
 start fresh. Resume stages in separate invocations to avoid either ambiguity.
 
+If training reaches its last step but the end-of-training best-model load fails, the
+checkpoints are still complete. Recover `sft_final` without retraining:
+
+```bash
+python train.py --config config.yaml --finalize-sft
+python train.py --config config.yaml --finalize-sft --checkpoint ./run/sft/checkpoint-12500
+```
+
+The first form selects the checkpoint recorded as best in `trainer_state.json`, or
+scores the retained checkpoints when no record survives. The recovery copies the
+adapter/processor files and does not load the base model or require a GPU. During
+normal training the best adapter is read from disk on CPU as well, so a GPU that
+becomes unavailable at the final step cannot discard a completed run.
+
 ## Notes
 
 - Review `split_dataset.py`'s manifest before training. It records row counts,
