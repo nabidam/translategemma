@@ -234,6 +234,36 @@ evaluation:
   # MetricX-24 was trained at 1536 tokens (MetricX-23 used 1024). Raising this
   # further produces unpredictable scores.
   metricx_max_length: 1536
+  # MetricX input form. "hybrid" uses the reference and is the strongest signal
+  # when references are complete; "qe" omits it and scores the candidate
+  # reference-free. The weights are the same, so both stay on one scale.
+  metricx_mode: "hybrid"
+  # Coverage audit of the test set's references, run before scoring. Rows whose
+  # reference does not cover its source (a short reference, or a character-ratio
+  # outlier for its domain) are dropped from MetricX hybrid and from COMET, so
+  # both are reported on one identical subset. They can still receive a
+  # reference-free MetricX score, written as metricx_qe_score.
+  # scripts/audit_eval_references.py runs the same audit standalone.
+  reference_audit:
+    enabled: false
+    sent_ratio_low: 0.6 # reference/source sentence count below this is short
+    char_ratio_loss: 0.75 # a short reference is excluded only below this char ratio
+    mad_k: 4.0 # per-domain char-ratio bounds: median +/- k * 1.4826 * MAD
+    min_domain_rows: 30 # smaller domains use pooled bounds
+    qe_partial: true # score excluded rows with MetricX QE
+    exclude_from_reference_metrics: true
+  # Reference-as-candidate probe, run once per test set before scoring. Each
+  # sampled reference is scored as if it were the candidate; a faithful
+  # reference must score near zero. A high median means the corpus, not the
+  # system, is what hybrid MetricX is measuring, and every delta inherits that
+  # bias. A failing probe aborts the run when fail_run is true.
+  metricx_sanity:
+    enabled: false
+    sample_rows: 32
+    max_median: 1.5
+    max_p95: 5.0
+    seed: 7
+    fail_run: true
   comet_enabled: true
   # XCOMET-XL (3.5B) is reference-based and gated on the Hub: accept the licence
   # once with the account whose token is on the host. XCOMET-XXL is 10.7B and

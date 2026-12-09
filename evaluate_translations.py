@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import random
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -31,6 +32,14 @@ from rich.progress import (
 from rich.table import Table
 
 from degeneration import audit_outputs
+from eval_references import (
+    FEATURE_COLUMNS,
+    audit_rows,
+    metricx_input_text,
+    sanity_stats,
+    sanity_verdict,
+    scoring_plan,
+)
 from language_pairs import (
     audit_language_rows,
     log_language_audit,
@@ -330,7 +339,7 @@ def _gather_cached_scores(output_dir, prefix, stage):
     return combined
 
 
-def _score_sharded(stage, total, config, prefix, force, score_fn, style):
+def _score_sharded(stage, total, config, prefix, force, score_fn, style, row_indices=None):
     """Run a cache-backed, rank-sharded scoring stage.
 
     Every rank scores its own round-robin slice into its own cache file, so a
@@ -344,10 +353,16 @@ def _score_sharded(stage, total, config, prefix, force, score_fn, style):
     called at all when this rank has nothing left to score, so the scoring model
     is never loaded for an empty slice; it must therefore contain no collective
     operations.
+
+    ``row_indices`` restricts scoring to a subset of the frame (used when
+    references are incomplete: hybrid MetricX sees only complete rows, QE sees
+    the rest). Unscored rows come back as NaN in the returned list, never as a
+    neutral score.
     """
     eval_cfg = config["evaluation"]
     output_dir = Path(eval_cfg["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
+    targets = list(range(total)) if row_indices is None else list(row_indices)
 
     state = PartialState()
     is_main = state.is_main_process
@@ -363,24 +378,28 @@ def _score_sharded(stage, total, config, prefix, force, score_fn, style):
     state.wait_for_everyone()
 
     cached = _gather_cached_scores(output_dir, prefix, stage)
-    if len(cached) == total:
+    if all(index in cached for index in targets):
         if is_main:
             logger.info(
                 "Found all %d cached %s scores for [bold green]%s[/bold green]. Skipping model loading.",
-                total, stage, prefix,
+                len(targets), stage, prefix,
             )
-        return [cached[i] for i in range(total)]
+        return _scores_for_frame(cached, total)
 
-    pending = [i for i in range(state.process_index, total, state.num_processes) if i not in cached]
+    pending = [
+        index for position, index in enumerate(targets)
+        if position % state.num_processes == state.process_index and index not in cached
+    ]
+    already_cached = sum(1 for index in targets if index in cached)
     if is_main:
         logger.info(
             "Scoring %s for [bold green]%s[/bold green] on %d process(es) (total: %d, remaining: %d)...",
-            stage, prefix, state.num_processes, total, total - len(cached),
+            stage, prefix, state.num_processes, len(targets), len(targets) - already_cached,
         )
 
     progress = make_progress(style, is_main)
     with open(rank_cache_path, "a", encoding="utf-8") as f_cache, progress:
-        task = progress.add_task(f"{stage} scoring ({prefix})", total=total, completed=len(cached))
+        task = progress.add_task(f"{stage} scoring ({prefix})", total=len(targets), completed=already_cached)
         if pending:
             for index, score in score_fn(pending):
                 f_cache.write(json.dumps({"index": index, "score": float(score)}, ensure_ascii=False) + "\n")
@@ -396,17 +415,29 @@ def _score_sharded(stage, total, config, prefix, force, score_fn, style):
     # Never default a missing row to a neutral value. A rank that died leaves
     # gaps, and for a lower-is-better metric like MetricX a 0.0 fill reads as a
     # flawless translation, so the corpus mean would improve as a run degraded.
-    if missing := [i for i in range(total) if i not in gathered]:
+    if missing := [index for index in targets if index not in gathered]:
         raise RuntimeError(
-            f"{stage} scoring produced {len(missing)} of {total} rows short for '{prefix}' "
+            f"{stage} scoring produced {len(missing)} of {len(targets)} rows short for '{prefix}' "
             f"(first missing indices: {missing[:10]}). A rank likely failed; inspect "
             f"{output_dir}/.cache_{prefix}_{stage}*.jsonl and re-run, or pass --force to rescore."
         )
-    return [gathered[i] for i in range(total)]
+    return _scores_for_frame(gathered, total)
 
 
-def evaluate_metricx(sources, hypotheses, references, config, prefix="", force=False):
-    """Score with a reference-based MetricX-24 hybrid model (lower is better)."""
+def _scores_for_frame(scored, total):
+    """Full-frame score list, NaN where ``row_indices`` excluded a row."""
+    missing = float("nan")
+    return [scored.get(index, missing) for index in range(total)]
+
+
+def evaluate_metricx(sources, hypotheses, references, config, prefix="", force=False,
+                     mode=None, row_indices=None, stage=None):
+    """Score with MetricX-24 (lower is better).
+
+    ``mode`` selects the input form: ``hybrid`` (reference-based, the default)
+    or ``qe`` (reference-free, for rows whose reference does not cover the
+    source). The weights are the same, so scores stay on one scale.
+    """
     try:
         from metricx24.models import MT5ForRegression
     except ImportError as error:
@@ -414,6 +445,8 @@ def evaluate_metricx(sources, hypotheses, references, config, prefix="", force=F
 
     eval_cfg = config["evaluation"]
     state = PartialState()
+    mode = mode or eval_cfg.get("metricx_mode", "hybrid")
+    stage = stage or ("metricx" if mode == "hybrid" else "metricx_qe")
 
     def score_fn(indices):
         if state.is_main_process:
@@ -425,7 +458,7 @@ def evaluate_metricx(sources, hypotheses, references, config, prefix="", force=F
         try:
             with torch.inference_mode():
                 for i in indices:
-                    text = f"source: {sources[i]} candidate: {hypotheses[i]} reference: {references[i]}"
+                    text = metricx_input_text(sources[i], hypotheses[i], references[i], mode)
                     inputs = tokenizer(
                         text, return_tensors="pt", truncation=True,
                         max_length=eval_cfg["metricx_max_length"], padding=False,
@@ -445,11 +478,14 @@ def evaluate_metricx(sources, hypotheses, references, config, prefix="", force=F
         finally:
             del model, tokenizer
 
-    scores = _score_sharded("metricx", len(sources), config, prefix, force, score_fn, "magenta")
-    if state.is_main_process:
+    scores = _score_sharded(stage, len(sources), config, prefix, force, score_fn, "magenta",
+                            row_indices=row_indices)
+    scored = [score for score in scores if not _is_missing(score)]
+    if state.is_main_process and scored:
         logger.info(
-            "MetricX finished for [bold green]%s[/bold green]. Mean (lower is better): [bold yellow]%.4f[/bold yellow]",
-            prefix, float(pd.Series(scores).mean()),
+            "MetricX (%s) finished for [bold green]%s[/bold green] on %d row(s). "
+            "Mean (lower is better): [bold yellow]%.4f[/bold yellow]",
+            mode, prefix, len(scored), sum(scored) / len(scored),
         )
     return scores
 
@@ -500,8 +536,13 @@ def _download_comet_checkpoint(model_id):
     return download_model(model_id)
 
 
-def evaluate_comet(sources, hypotheses, references, config, prefix="", force=False):
-    """Score with a COMET checkpoint (higher is better), sharded across ranks."""
+def evaluate_comet(sources, hypotheses, references, config, prefix="", force=False,
+                   row_indices=None):
+    """Score with a COMET checkpoint (higher is better), sharded across ranks.
+
+    ``row_indices`` restricts scoring to rows whose reference covers its source,
+    matching the MetricX hybrid subset.
+    """
     eval_cfg = config["evaluation"]
     state = PartialState()
     checkpoint = _download_comet_checkpoint(eval_cfg["comet_model_id"])
@@ -546,15 +587,18 @@ def evaluate_comet(sources, hypotheses, references, config, prefix="", force=Fal
         finally:
             del model
 
-    scores = _score_sharded("comet", len(sources), config, prefix, force, score_fn, "green")
+    scores = _score_sharded("comet", len(sources), config, prefix, force, score_fn, "green",
+                            row_indices=row_indices)
     # Recomputed rather than taken from output.system_score: each rank only sees
     # its own shard, and for these checkpoints the system score is the mean of
-    # the segment scores.
-    system_score = float(pd.Series(scores).mean())
-    if state.is_main_process:
+    # the segment scores. Rows outside row_indices are NaN and are skipped.
+    scored = [score for score in scores if not _is_missing(score)]
+    system_score = float(sum(scored) / len(scored)) if scored else float("nan")
+    if state.is_main_process and scored:
         logger.info(
-            "COMET finished for [bold green]%s[/bold green]. System score (higher is better): [bold yellow]%.4f[/bold yellow]",
-            prefix, system_score,
+            "COMET finished for [bold green]%s[/bold green] on %d row(s). "
+            "System score (higher is better): [bold yellow]%.4f[/bold yellow]",
+            prefix, len(scored), system_score,
         )
     return scores, system_score
 
@@ -581,9 +625,16 @@ def _summarize_by_direction(results, config):
             "clean_rows": audit["clean_rows"],
         }
         if "metricx_score" in frame.columns:
-            entry["metricx_mean_lower_is_better"] = float(frame["metricx_score"].mean())
+            entry["metricx_mean_lower_is_better"] = _mean_over_present(frame["metricx_score"])
+            entry["metricx_scored_rows"] = int(frame["metricx_score"].notna().sum())
+        if "metricx_qe_score" in frame.columns:
+            entry["metricx_qe_partial_mean_lower_is_better"] = _mean_over_present(
+                frame["metricx_qe_score"]
+            )
+            entry["metricx_qe_partial_rows"] = int(frame["metricx_qe_score"].notna().sum())
         if "comet_score" in frame.columns:
-            entry["comet_system_score_higher_is_better"] = float(frame["comet_score"].mean())
+            entry["comet_system_score_higher_is_better"] = _mean_over_present(frame["comet_score"])
+            entry["comet_scored_rows"] = int(frame["comet_score"].notna().sum())
         transparent = {}
         for name in TRANSPARENT_METRICS:
             if name not in frame.columns:
@@ -608,16 +659,125 @@ def _write_human_review_sample(results, config, output_dir, prefix):
               .reset_index(drop=True))
     candidates = [
         data_cfg["id_column"], domain_column, data_cfg["source_column"],
-        data_cfg["target_column"], "generated_farsi", "metricx_score", "comet_score",
+        data_cfg["target_column"], "generated_farsi", "metricx_score",
+        "metricx_qe_score", "comet_score",
         *TRANSPARENT_METRICS,
     ]
     columns = [column for column in candidates if column in sample]
     sample[columns].to_csv(output_dir / f"{prefix}_{eval_cfg['human_review_filename']}", index=False)
 
 
+def _mean_over_present(values):
+    """Arithmetic mean over non-NaN scores, or None when nothing was scored."""
+    present = [value for value in values if not _is_missing(value)]
+    return float(sum(present) / len(present)) if present else None
+
+
+def _reference_audit(test_df, config):
+    """Coverage audit for the test split, or None when it is disabled.
+
+    Returns ``(flagged_rows, bounds)``; ``flagged_rows`` has one record per row
+    in dataset order, so an index into it is an index into the results frame.
+    """
+    settings = config["evaluation"].get("reference_audit") or {}
+    if not settings.get("enabled", False):
+        return None
+    data_cfg = config["data"]
+    id_column = data_cfg["id_column"] if data_cfg["id_column"] in test_df.columns else None
+    return audit_rows(
+        test_df.to_dict("records"),
+        source_key=data_cfg["source_column"],
+        target_key=data_cfg["target_column"],
+        domain_key=data_cfg["domain_column"],
+        id_key=id_column,
+        sent_ratio_low=float(settings.get("sent_ratio_low", 0.6)),
+        char_ratio_loss=float(settings.get("char_ratio_loss", 0.75)),
+        mad_k=float(settings.get("mad_k", 4.0)),
+        min_domain_rows=int(settings.get("min_domain_rows", 30)),
+    )
+
+
+def _run_metricx_sanity(sources, references, config, force=False):
+    """Probe whether this corpus' references can be used by MetricX hybrid.
+
+    Each sampled reference is scored as if it were the candidate. A complete,
+    aligned reference must score near zero; a high median means the corpus, not
+    the system, is what the reference-based metrics are measuring. Runs on
+    every rank so the collective in ``_score_sharded`` stays symmetric, and
+    raises on every rank when the gate fails.
+    """
+    settings = config["evaluation"].get("metricx_sanity") or {}
+    if not settings.get("enabled", False):
+        return None
+    total = len(sources)
+    rows = min(int(settings.get("sample_rows", 32)), total)
+    if rows <= 0:
+        return None
+    row_indices = sorted(random.Random(int(settings.get("seed", 7))).sample(range(total), rows))
+    scores = evaluate_metricx(
+        sources, references, references, config,
+        # A corpus-level probe: one cache for the dataset, not one per system.
+        prefix="reference", force=force,
+        mode="hybrid", row_indices=row_indices, stage="metricx_reference",
+    )
+    stats = sanity_stats([score for score in scores if not _is_missing(score)])
+    max_median = float(settings.get("max_median", 1.5))
+    max_p95 = float(settings.get("max_p95", 5.0))
+    passed, failures = sanity_verdict(stats, max_median, max_p95)
+    result = {
+        "stats": stats, "passed": passed, "failures": failures,
+        "max_median": max_median, "max_p95": max_p95,
+        "sample_rows": len(row_indices),
+    }
+    if PartialState().is_main_process:
+        logger.info(
+            "MetricX reference-as-candidate probe on %d rows: median %s, p95 %s",
+            stats["rows"],
+            "—" if stats["median"] is None else f"{stats['median']:.3f}",
+            "—" if stats["p95"] is None else f"{stats['p95']:.3f}",
+        )
+    if not passed:
+        message = (
+            "MetricX reference probe failed (references do not cover their sources): "
+            + "; ".join(failures)
+            + ". Fix or exclude partial references (scripts/audit_eval_references.py) "
+            "before trusting hybrid scores."
+        )
+        if settings.get("fail_run", True):
+            raise RuntimeError(message)
+        if PartialState().is_main_process:
+            logger.warning(message)
+    return result
+
+
+def _scoring_plan(results, config, reference_audit):
+    """Row subsets for each scorer, given the reference audit.
+
+    Without an audit every row is scored by both metrics, which is the old
+    behaviour; with one, partial rows leave the reference-based metrics and
+    (optionally) keep a QE score so they are still reported.
+    """
+    settings = config["evaluation"]
+    audit_settings = settings.get("reference_audit") or {}
+    partial_indices = []
+    if reference_audit is not None:
+        flagged, _ = reference_audit
+        partial_indices = [index for index, record in enumerate(flagged) if record["partial"]]
+    return scoring_plan(
+        len(results), partial_indices,
+        metricx_mode=settings.get("metricx_mode", "hybrid"),
+        qe_partial=bool(audit_settings.get("qe_partial", True)),
+        exclude_partial_from_reference_metrics=bool(
+            audit_settings.get("exclude_from_reference_metrics", True)
+        ),
+    )
+
+
 def _run_one(config, adapter_path, prefix, force=False):
     data_cfg, eval_cfg = config["data"], config["evaluation"]
     is_main = PartialState().is_main_process
+    output_dir = Path(eval_cfg["output_dir"])
+    output_dir.mkdir(parents=True, exist_ok=True)
     if is_main:
         console.print(Panel(f"[bold green]Starting Evaluation Stage: {prefix.upper()}[/bold green]\nAdapter: {adapter_path or 'Base Model'}", border_style="cyan"))
     test_df = pd.read_json(data_cfg["test_dataset_path"], lines=True)
@@ -646,8 +806,32 @@ def _run_one(config, adapter_path, prefix, force=False):
     ]
     results["resolved_src_lang"] = [source for source, _ in resolved_pairs]
     results["resolved_tgt_lang"] = [target for _, target in resolved_pairs]
-    results["generated_farsi"] = generate_translations(test_df, config, adapter_path, prefix=prefix, force=force)
     summary = {"label": prefix, "examples": len(results), "adapter_path": adapter_path}
+    reference_audit = _reference_audit(test_df, config)
+    if reference_audit is not None:
+        flagged, _ = reference_audit
+        partial_ids = [record["sample_id"] for record in flagged if record["partial"]]
+        if is_main:
+            pd.DataFrame(flagged)[FEATURE_COLUMNS].to_csv(output_dir / "ref_quality.csv", index=False)
+            logger.info(
+                "Reference audit: [bold]%d[/bold] of %d rows have a partial reference "
+                "(%.1f%%); wrote ref_quality.csv",
+                len(partial_ids), len(flagged),
+                100 * len(partial_ids) / len(flagged) if flagged else 0.0,
+            )
+        summary["reference_audit"] = {
+            "rows": len(flagged),
+            "partial_rows": len(partial_ids),
+            "partial_share": round(len(partial_ids) / len(flagged), 4) if flagged else None,
+        }
+    scoring_rows = _scoring_plan(results, config, reference_audit)
+    if eval_cfg["metricx_enabled"]:
+        # Cheap corpus-level check, run before generation so a bad reference
+        # set fails the run instead of after an hour of decoding.
+        sanity = _run_metricx_sanity(sources, references, config, force=force)
+        if sanity is not None:
+            summary["metricx_sanity"] = sanity
+    results["generated_farsi"] = generate_translations(test_df, config, adapter_path, prefix=prefix, force=force)
     if eval_cfg.get("degeneration_audit_enabled", True):
         # Runs before the scoring models load. MetricX and COMET are corpus
         # averages and cannot express "this system stopped translating and
@@ -686,16 +870,39 @@ def _run_one(config, adapter_path, prefix, force=False):
                 "scored_rows": int(values.notna().sum()),
             }
     if eval_cfg["metricx_enabled"]:
-        results["metricx_score"] = evaluate_metricx(sources, results["generated_farsi"].tolist(), references, config, prefix=prefix, force=force)
-        summary["metricx_mean_lower_is_better"] = float(results["metricx_score"].mean())
+        mode = eval_cfg.get("metricx_mode", "hybrid")
+        metricx_rows = scoring_rows["metricx_qe"] if mode == "qe" else scoring_rows["metricx_hybrid"]
+        results["metricx_score"] = evaluate_metricx(
+            sources, results["generated_farsi"].tolist(), references, config,
+            prefix=prefix, force=force, mode=mode, row_indices=metricx_rows,
+        )
+        summary["metricx_mode"] = mode
+        summary["metricx_mean_lower_is_better"] = _mean_over_present(results["metricx_score"])
+        summary["metricx_scored_rows"] = int(results["metricx_score"].notna().sum())
+        if mode == "hybrid" and scoring_rows["metricx_qe"]:
+            # Partial rows get a reference-free score so they are not lost, but
+            # never become the headline: that number is not comparable with the
+            # hybrid one above.
+            results["metricx_qe_score"] = evaluate_metricx(
+                sources, results["generated_farsi"].tolist(), references, config,
+                prefix=prefix, force=force, mode="qe", row_indices=scoring_rows["metricx_qe"],
+            )
+            summary["metricx_qe_partial_mean_lower_is_better"] = _mean_over_present(
+                results["metricx_qe_score"]
+            )
+            summary["metricx_qe_partial_rows"] = int(results["metricx_qe_score"].notna().sum())
     if eval_cfg["comet_enabled"]:
         # Every rank participates: evaluate_comet shards like MetricX and
         # contains a barrier, so a main-process-only call would deadlock.
         scores, system_score = evaluate_comet(
-            sources, results["generated_farsi"].tolist(), references, config, prefix=prefix, force=force
+            sources, results["generated_farsi"].tolist(), references, config,
+            prefix=prefix, force=force, row_indices=scoring_rows["reference_based"],
         )
         results["comet_score"] = scores
-        summary["comet_system_score_higher_is_better"] = float(system_score)
+        summary["comet_system_score_higher_is_better"] = (
+            None if _is_missing(system_score) else system_score
+        )
+        summary["comet_scored_rows"] = int(results["comet_score"].notna().sum())
     output_dir = Path(eval_cfg["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
     if is_main:
@@ -745,6 +952,7 @@ def run_evaluation(config, adapter_path=None, force=False):
 METRIC_LABELS = {
     "clean_rate": "Clean decoding",
     "metricx": "MetricX",
+    "metricx_qe": "MetricX QE (partial refs)",
     "comet": "COMET",
     "sentence_bleu": "BLEU",
     "sentence_chrf": "chrF++",
@@ -775,9 +983,15 @@ def _collect_metrics(summary):
     if audit := summary.get("degeneration"):
         metrics["clean_rate"] = (audit["clean_rate"], "higher", None)
     if "metricx_mean_lower_is_better" in summary:
-        metrics["metricx"] = (summary["metricx_mean_lower_is_better"], METRIC_DIRECTIONS["metricx"], None)
+        metrics["metricx"] = (summary["metricx_mean_lower_is_better"], METRIC_DIRECTIONS["metricx"], summary.get("metricx_scored_rows"))
+    if "metricx_qe_partial_mean_lower_is_better" in summary:
+        metrics["metricx_qe"] = (
+            summary["metricx_qe_partial_mean_lower_is_better"],
+            METRIC_DIRECTIONS["metricx"],
+            summary.get("metricx_qe_partial_rows"),
+        )
     if "comet_system_score_higher_is_better" in summary:
-        metrics["comet"] = (summary["comet_system_score_higher_is_better"], METRIC_DIRECTIONS["comet"], None)
+        metrics["comet"] = (summary["comet_system_score_higher_is_better"], METRIC_DIRECTIONS["comet"], summary.get("comet_scored_rows"))
     for name, entry in (summary.get("transparent") or {}).items():
         metrics[name] = (entry["mean"], entry["direction"], entry["scored_rows"])
     return metrics

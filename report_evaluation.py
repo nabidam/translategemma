@@ -37,6 +37,7 @@ HYPOTHESIS_COLUMN = "generated_farsi"
 # percentage points; digits is the fixed-point precision for the others.
 METRIC_SPECS = {
     "metricx": {"column": "metricx_score", "label": "MetricX", "lower_is_better": True, "percent": False, "digits": 4},
+    "metricx_qe": {"column": "metricx_qe_score", "label": "MetricX QE (partial refs)", "lower_is_better": True, "percent": False, "digits": 4},
     "comet": {"column": "comet_score", "label": "COMET", "lower_is_better": False, "percent": False, "digits": 4},
     "sentence_bleu": {"column": "sentence_bleu", "label": "BLEU", "lower_is_better": False, "percent": False, "digits": 2},
     "sentence_chrf": {"column": "sentence_chrf", "label": "chrF++", "lower_is_better": False, "percent": False, "digits": 2},
