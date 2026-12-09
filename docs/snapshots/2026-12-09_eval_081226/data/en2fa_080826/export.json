@@ -1,0 +1,21 @@
+{
+  "source_evaluation_set": {
+    "id": 1,
+    "name": "eval_en2fa_080826"
+  },
+  "format": "jsonl",
+  "columns": [
+    "sample_id",
+    "batch_id",
+    "source_id",
+    "src_lang",
+    "tgt_lang",
+    "domain",
+    "document_id",
+    "source_text",
+    "target_text",
+    "evaluation_split",
+    "human_verify"
+  ],
+  "includes_evaluation_set_metadata": true
+}

@@ -1,0 +1,29 @@
+{
+  "id": 2,
+  "name": "eval_ru2fa_021226",
+  "description": null,
+  "kind": "sampled",
+  "sample_count": 1000,
+  "spec": {
+    "kind": "sampled",
+    "name": "eval_ru2fa_021226",
+    "seed": 42,
+    "limit": null,
+    "filters": {
+      "domains": [],
+      "batch_ids": [],
+      "src_langs": [],
+      "tgt_langs": [],
+      "source_ids": [],
+      "max_quality": null,
+      "min_quality": null,
+      "human_verify": null,
+      "text_contains": null,
+      "evaluation_splits": []
+    },
+    "sample_ids": null,
+    "description": null,
+    "reservation_id": 2
+  },
+  "created_at": "2026-12-03T11:37:52.580998+00:00"
+}

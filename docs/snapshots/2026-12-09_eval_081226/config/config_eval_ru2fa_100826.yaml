@@ -1,0 +1,248 @@
+model:
+  base_model_id: google/translategemma-12b-it
+  output_dir: ./tg_12b_ru_en_20261205
+  sft_checkpoint_subdir: sft
+  sft_final_subdir: sft_final
+  dpo_checkpoint_subdir: dpo
+  dpo_final_subdir: dpo_final
+  run_metadata_filename: run_metadata.json
+  dtype: bfloat16
+  attn_implementation: flash_attention_3
+  use_4bit: false
+  bnb_4bit_quant_type: nf4
+  bnb_4bit_use_double_quant: true
+data:
+  train_sft_dataset_path: data/splits/train.jsonl
+  validation_sft_dataset_path: data/splits/validation.jsonl
+  test_dataset_path: data/eval_ru2fa_031226/data.jsonl
+  dpo_train_dataset_path: data/dpo_train_farsi_science.jsonl
+  source_lang: en
+  target_lang: fa
+  source_lang_column: src_lang
+  target_lang_column: tgt_lang
+  source_column: source_text
+  target_column: target_text
+  dpo_chosen_column: farsi_chosen
+  dpo_rejected_column: farsi_rejected
+  id_column: id
+  domain_column: domain
+  prepared_cache_dir: ./data/prepared_cache
+splitting:
+  input_dataset_path: data/sft_farsi_science.jsonl
+  output_dir: data/splits
+  train_filename: train.jsonl
+  validation_filename: validation.jsonl
+  test_filename: test.jsonl
+  group_id_delimiter: ':'
+  train_ratio: 0.9
+  validation_ratio: 0.05
+  test_ratio: 0.05
+  seed: 42
+  deduplicate_by_source: true
+  stratify_by_domain: true
+  manifest_filename: split_manifest.json
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  exclude_modules: .*vision_tower.*
+  target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+training:
+  run_sft: true
+  run_dpo: false
+  seed: 42
+  batch_size: 6
+  eval_batch_size: 2
+  validation_max_examples: 10000
+  effective_batch_size: 48
+  gradient_accumulation_steps: 8
+  learning_rate: 0.0002
+  dpo_learning_rate: 5.0e-06
+  dpo_epochs: 1
+  dpo_beta: 0.1
+  epochs: 3
+  bf16: true
+  max_length: 2048
+  truncation_side: right
+  drop_overlength_examples: true
+  stop_file: null
+  stop_file_check_steps: 10
+  pad_to_multiple_of: 8
+  group_by_length: false
+  length_column_name: length
+  packing: true
+  packing_strategy: bfd
+  gradient_checkpointing: true
+  gradient_checkpointing_kwargs:
+    use_reentrant: false
+  use_liger_kernel: true
+  max_grad_norm: 1.0
+  warmup_ratio: 0.03
+  lr_scheduler_type: cosine
+  logging_steps: 100
+  evaluation_strategy: steps
+  eval_steps: 500
+  save_strategy: steps
+  save_steps: 500
+  save_total_limit: 2
+  load_best_model_at_end: true
+  metric_for_best_model: eval_loss
+  greater_is_better: false
+  resume_from_checkpoint: null
+  dataloader_num_workers: 2
+  dataloader_pin_memory: true
+  dataloader_persistent_workers: true
+  tokenize_num_proc: 16
+  optimizer: adamw_torch_fused
+  report_to: none
+length_analysis:
+  dataset_path: null
+  percentiles:
+  - 50
+  - 75
+  - 90
+  - 95
+  - 99
+  - 99.9
+  max_examples: null
+  candidate_max_lengths:
+  - 512
+  - 1024
+  - 1536
+  - 2048
+  report_path: logs/token_length_report.json
+evaluation:
+  run_after_training: false
+  run_baseline: true
+  adapter_path: null
+  output_dir: ./evaluation_081226_ru2fa_100826
+  adapter_prefix: adapter
+  baseline_prefix: base
+  detailed_filename: detailed_scores.csv
+  summary_filename: summary.json
+  human_review_filename: human_review_sample.csv
+  human_review_seed: 42
+  eval_batch_size: 8
+  max_new_tokens: 1024
+  do_sample: false
+  temperature: 1.0
+  top_p: 1.0
+  num_beams: 1
+  transparent_metrics_enabled: true
+  transparent_metrics:
+    chrf_word_order: 2
+    metrics:
+    - sentence_bleu
+    - sentence_chrf
+    - number_preservation
+    - acronym_preservation
+    - formula_preservation
+    - empty_output
+    - source_copy
+  metricx_enabled: true
+  metricx_model_id: google/metricx-24-hybrid-xl-v2p6-bfloat16
+  metricx_tokenizer_id: google/mt5-xl
+  metricx_max_length: 1536
+  comet_enabled: true
+  comet_model_id: Unbabel/XCOMET-XL
+  comet_batch_size: 8
+  comet_gpus: 1
+  human_review_samples_per_domain: 15
+  degeneration_audit_enabled: true
+  max_degeneration_rate: 0.15
+logging:
+  logs_dir: logs
+  level: INFO
+  file_level: DEBUG
+canary:
+  max_examples: 32
+  max_steps: null
+  output_dir: ./translategemma-farsi-science-canary-test
+  run_after_training: false
+  evaluation_output_dir: ./evaluation-canary
+  resume_from_checkpoint: null
+benchmark:
+  types:
+  - gpu_count
+  - batch_size
+  - training_options
+  model_sizes:
+  - 4b
+  - 12b
+  - 27b
+  model_profiles:
+    4b:
+      model:
+        base_model_id: google/translategemma-4b-it
+      per_device_batch_size: 12
+      effective_batch_size: 96
+      batch_sizes:
+      - 3
+      - 6
+      - 12
+    12b:
+      model:
+        base_model_id: google/translategemma-12b-it
+      per_device_batch_size: 6
+      effective_batch_size: 48
+      batch_sizes:
+      - 2
+      - 3
+      - 6
+    27b:
+      model:
+        base_model_id: google/translategemma-27b-it
+      per_device_batch_size: 2
+      effective_batch_size: 16
+      batch_sizes:
+      - 1
+      - 2
+  gpu_counts:
+  - 1
+  - 2
+  - 4
+  - 8
+  batch_gpu_count: 1
+  training_options_gpu_count: 1
+  training_option_profiles:
+  - name: checkpointing_packing
+    gradient_checkpointing: true
+    packing: true
+  - name: checkpointing_only
+    gradient_checkpointing: true
+    packing: false
+  - name: packing_only
+    gradient_checkpointing: false
+    packing: true
+  - name: neither
+    gradient_checkpointing: false
+    packing: false
+  accelerate_config_pattern: accelerate_configs/h200_{gpu_count}gpu.yaml
+  max_examples: 20000
+  max_steps: 200
+  warmup_steps: 5
+  run_evaluation: true
+  collect_gpu_telemetry: true
+  telemetry_interval_seconds: 1.0
+  fail_fast: false
+  output_dir: logs/training_benchmark
+  report_filename: benchmark_results.json
+  devices: null
+eval_batch_search:
+  train_max_examples: 1
+  validation_max_examples: null
+  max_steps: 1
+  eval_batch_sizes:
+  - 2
+  - 4
+  - 6
+  - 8
+  - 12
+  output_dir: logs/eval_batch_search

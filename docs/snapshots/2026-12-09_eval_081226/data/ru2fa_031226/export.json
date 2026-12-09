@@ -1,0 +1,31 @@
+{
+  "source_evaluation_set": {
+    "id": 2,
+    "name": "eval_ru2fa_021226"
+  },
+  "format": "jsonl",
+  "columns": [
+    "sample_id",
+    "batch_id",
+    "source_id",
+    "src_lang",
+    "tgt_lang",
+    "domain",
+    "quality",
+    "document_id",
+    "source_text",
+    "target_text",
+    "meta",
+    "evaluation_split",
+    "human_verify",
+    "n_tokens",
+    "length_bucket",
+    "has_math",
+    "has_numbers_units",
+    "has_acronyms",
+    "has_mixed_script",
+    "is_rare_term",
+    "rare_term_score"
+  ],
+  "includes_evaluation_set_metadata": true
+}

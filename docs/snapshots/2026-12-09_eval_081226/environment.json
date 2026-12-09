@@ -1,0 +1,36 @@
+{
+  "snapshot": "2026-12-09_eval_081226",
+  "created": "2026-12-09T07:58:50.936479+00:00",
+  "image": "translategemma:cu128-fa3-py312",
+  "image_id": "sha256:3c3ce6bb9237c63e7fb816e6a1c4bb7acdf8539dfa74f715df8cf58be6cd03ae",
+  "metricx_model": "google/metricx-24-hybrid-xl-v2p6-bfloat16",
+  "metricx_tokenizer": "google/mt5-xl",
+  "metricx_max_length": 1536,
+  "comet_model": "Unbabel/wmt22-comet-da",
+  "adapters": {
+    "ruen": "/workspace/tg_12b_ru_en_20261205/sft_final",
+    "100826": "/workspace/translategemma-farsi-science_100826/sft/checkpoint-23500"
+  },
+  "datasets": {
+    "en2fa": {
+      "path": "/workspace/data/eval_en2fa_080826/data.jsonl",
+      "sha256": "6590d00e7ec6e45d3bbb27912666fa41e52a61229d559e055bf966fb4db46420"
+    },
+    "ru2fa": {
+      "path": "/workspace/data/eval_ru2fa_031226/data.jsonl",
+      "sha256": "f281bcbee6cbc6b490d4b99a37da66eadc8e24ad232fc39b9048f066d0ec891b"
+    }
+  },
+  "configs": {
+    "en2fa_ruen": "8a5927f64d9938c152d0cc20188c118513a3a91ed11170cec16b6360c7195304",
+    "en2fa_100826": "9c0079a4ed3a2ed33ff391a9051adac46e88ad62a988c1fab4e68f2fedeac8fb",
+    "ru2fa_ruen": "73e52c314d8ed67868fa980c0556a819063d410ee726bdb9926c30faae2106e8",
+    "ru2fa_100826": "81c4b3bcb5647403eb1fe0d05120ac174fda7ca9602d755a56ad80a7cf941d83"
+  },
+  "runs": {
+    "en2fa:ruen": "/workspace/evaluation_081226_en2fa_ruen",
+    "en2fa:100826": "/workspace/evaluation_081226_en2fa_100826",
+    "ru2fa:ruen": "/workspace/evaluation_081226_ru2fa_ruen",
+    "ru2fa:100826": "/workspace/evaluation_081226_ru2fa_100826"
+  }
+}

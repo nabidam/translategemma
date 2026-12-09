@@ -1,0 +1,204 @@
+sample_id,src_lang,tgt_lang,domain,n_src_sent,n_ref_sent,char_ratio,ref_terminal,sent_ratio
+2500027,en,fa,Energetic Materials & Propulsion Chemistry,4,4,0.865,True,1.0
+2505226,en,fa,Aerospace Engineering,9,7,0.824,True,0.778
+2512745,en,fa,Naval Architecture,1,1,0.737,False,1.0
+2514429,en,fa,Aerospace Engineering,2,2,0.807,False,1.0
+2521347,en,fa,Naval Architecture,3,3,0.892,True,1.0
+2523293,en,fa,Aerospace Engineering,15,13,1.008,False,0.867
+2534505,en,fa,Life Support Systems,2,1,0.925,True,0.5
+2242,en,fa,Mechanical Engineering,3,3,0.829,True,1.0
+4706,en,fa,Earth and Environmental Sciences,7,6,0.881,True,0.857
+6562,en,fa,Mechanical Engineering,17,17,0.979,True,1.0
+15725,en,fa,Earth and Environmental Sciences,1,1,0.79,True,1.0
+19096,en,fa,Earth and Environmental Sciences,1,1,0.906,False,1.0
+21401,en,fa,Computer Science,2,2,0.994,False,1.0
+24129,en,fa,Materials Science,1,1,0.85,False,1.0
+43017,en,fa,Computer Science,6,6,0.81,False,1.0
+904870,en,fa,Earth and Environmental Sciences,5,5,0.773,True,1.0
+904948,en,fa,Interdisciplinary Domains,19,24,1.015,False,1.263
+907545,en,fa,Materials Science,10,10,0.901,True,1.0
+908008,en,fa,Earth and Environmental Sciences,1,1,1.016,False,1.0
+920207,en,fa,Computer Science,8,14,0.942,False,1.75
+930143,en,fa,Interdisciplinary Domains,4,4,1.052,True,1.0
+936551,en,fa,Earth and Environmental Sciences,3,3,0.938,True,1.0
+200976,en,fa,Interdisciplinary Domains,6,6,0.812,True,1.0
+201456,en,fa,Mathematics,3,3,1.149,True,1.0
+202616,en,fa,Earth and Environmental Sciences,4,3,0.954,True,0.75
+211578,en,fa,Mathematics,2,2,0.732,True,1.0
+213476,en,fa,Interdisciplinary Domains,1,1,0.8,True,1.0
+213477,en,fa,Mechanical Engineering,4,4,1.015,True,1.0
+213972,en,fa,Interdisciplinary Domains,1,1,0.762,True,1.0
+214348,en,fa,Mathematics,16,13,0.887,True,0.812
+215015,en,fa,Computer Science,11,11,0.95,True,1.0
+215947,en,fa,Earth and Environmental Sciences,1,1,0.868,True,1.0
+217352,en,fa,Physics,8,6,0.824,True,0.75
+225400,en,fa,Physics,1,1,0.875,False,1.0
+225643,en,fa,Mathematics,4,3,0.928,True,0.75
+228242,en,fa,Interdisciplinary Domains,3,3,1.095,False,1.0
+233113,en,fa,Earth and Environmental Sciences,6,10,0.884,False,1.667
+244061,en,fa,Materials Science,1,1,0.787,False,1.0
+1250144,en,fa,Computer Science,1,1,0.97,False,1.0
+849616,en,fa,Interdisciplinary Domains,12,6,0.404,True,0.5
+850126,en,fa,Materials Science,6,9,0.931,True,1.5
+851040,en,fa,Earth and Environmental Sciences,9,9,0.888,True,1.0
+854035,en,fa,Electrical and Electronic Engineering,29,26,0.915,True,0.897
+854927,en,fa,Interdisciplinary Domains,4,4,0.718,True,1.0
+856023,en,fa,Earth and Environmental Sciences,2,2,0.88,False,1.0
+859344,en,fa,Interdisciplinary Domains,11,11,0.923,True,1.0
+861591,en,fa,Materials Science,1,2,0.874,False,2.0
+864470,en,fa,Earth and Environmental Sciences,1,1,0.625,False,1.0
+866865,en,fa,Earth and Environmental Sciences,6,6,0.912,True,1.0
+867270,en,fa,Earth and Environmental Sciences,5,11,0.891,True,2.2
+867919,en,fa,Earth and Environmental Sciences,1,1,0.55,False,1.0
+869214,en,fa,Computer Science,6,5,0.864,True,0.833
+869401,en,fa,Earth and Environmental Sciences,1,1,0.769,True,1.0
+870820,en,fa,Mechanical Engineering,8,8,0.92,False,1.0
+872208,en,fa,Electrical and Electronic Engineering,10,8,0.475,True,0.8
+876576,en,fa,Physics,3,3,0.786,True,1.0
+877778,en,fa,Materials Science,14,10,0.949,True,0.714
+879584,en,fa,Earth and Environmental Sciences,4,4,0.938,True,1.0
+882953,en,fa,Materials Science,18,17,1.003,False,0.944
+885057,en,fa,Earth and Environmental Sciences,6,6,1.016,True,1.0
+886155,en,fa,Earth and Environmental Sciences,1,1,0.979,True,1.0
+886637,en,fa,Earth and Environmental Sciences,5,5,0.98,True,1.0
+888771,en,fa,Earth and Environmental Sciences,3,4,0.885,True,1.333
+1850506,en,fa,Mathematics,3,3,0.828,True,1.0
+1852368,en,fa,Mechanical Engineering,36,36,0.874,False,1.0
+1856524,en,fa,Mechanical Engineering,1,1,0.694,False,1.0
+1865637,en,fa,Mechanical Engineering,5,5,0.908,True,1.0
+1868381,en,fa,Computer Science,8,9,0.778,True,1.125
+1873085,en,fa,Physics,4,4,0.985,True,1.0
+1876538,en,fa,Energy Engineering,2,2,0.849,True,1.0
+1886032,en,fa,Mechanical Engineering,1,1,1.0,False,1.0
+5842800,en,fa,general,1,1,0.909,False,1.0
+948755,en,fa,Mechanical Engineering,7,6,0.942,True,0.857
+948851,en,fa,Materials Science,7,7,0.787,False,1.0
+962442,en,fa,Earth and Environmental Sciences,3,3,0.955,False,1.0
+966389,en,fa,Interdisciplinary Domains,5,5,0.88,True,1.0
+967513,en,fa,Mechanical Engineering,9,9,0.839,True,1.0
+970071,en,fa,Earth and Environmental Sciences,13,13,0.882,True,1.0
+970685,en,fa,Earth and Environmental Sciences,6,16,1.03,False,2.667
+973983,en,fa,Physics,10,10,0.933,True,1.0
+983614,en,fa,Earth and Environmental Sciences,14,10,1.137,True,0.714
+983968,en,fa,Materials Science,1,1,0.758,False,1.0
+984820,en,fa,Earth and Environmental Sciences,6,9,0.969,False,1.5
+985752,en,fa,Mechanical Engineering,3,2,0.887,True,0.667
+989628,en,fa,Earth and Environmental Sciences,2,2,0.929,False,1.0
+992304,en,fa,Earth and Environmental Sciences,7,10,0.816,False,1.429
+996723,en,fa,Interdisciplinary Domains,5,6,0.869,True,1.2
+1651676,en,fa,Materials Science,2,2,0.811,True,1.0
+1661216,en,fa,Materials Science,3,12,1.005,False,4.0
+1663350,en,fa,Materials Science,6,6,1.004,True,1.0
+1674311,en,fa,Materials Science,1,1,0.988,False,1.0
+1689620,en,fa,Mathematics,8,7,0.85,True,0.875
+2406187,en,fa,Energetic Materials & Propulsion Chemistry,3,3,1.059,False,1.0
+2411508,en,fa,Aerospace Engineering,1,1,0.851,False,1.0
+2412804,en,fa,Energetic Materials & Propulsion Chemistry,1,1,0.939,False,1.0
+2414245,en,fa,Aerospace Engineering,1,1,0.957,True,1.0
+2090744,en,fa,Electrical and Electronic Engineering,7,6,0.943,True,0.857
+2092673,en,fa,Electrical and Electronic Engineering,7,6,0.91,False,0.857
+2096227,en,fa,Physics,4,1,0.549,False,0.25
+2108093,en,fa,Mathematics,6,6,0.92,False,1.0
+2112833,en,fa,Mechanical Engineering,13,17,0.847,False,1.308
+2118077,en,fa,Physics,1,1,0.717,False,1.0
+2119753,en,fa,Aerospace Engineering,3,3,0.927,True,1.0
+2121869,en,fa,Physics,8,7,0.978,True,0.875
+2127644,en,fa,Mathematics,19,17,0.931,True,0.895
+2134210,en,fa,Mathematics,1,1,0.707,False,1.0
+2134678,en,fa,Mathematics,22,22,1.049,True,1.0
+150268,en,fa,Mechanical Engineering,13,13,0.876,True,1.0
+153672,en,fa,Physics,15,14,0.888,True,0.933
+154569,en,fa,Computer Science,12,10,0.912,True,0.833
+155941,en,fa,Interdisciplinary Domains,4,3,1.04,True,0.75
+161854,en,fa,Materials Science,1,1,1.08,False,1.0
+165328,en,fa,Earth and Environmental Sciences,1,1,0.773,False,1.0
+182835,en,fa,Earth and Environmental Sciences,1,1,1.111,False,1.0
+185379,en,fa,Physics,4,4,0.895,True,1.0
+192727,en,fa,Physics,4,3,0.923,True,0.75
+604825,en,fa,Interdisciplinary Domains,1,1,1.148,True,1.0
+628089,en,fa,Earth and Environmental Sciences,10,10,1.025,False,1.0
+639965,en,fa,Computer Science,12,8,0.919,True,0.667
+644730,en,fa,Materials Science,7,5,0.859,True,0.714
+1894267,en,fa,Energy Engineering,1,2,0.818,False,2.0
+1902615,en,fa,Mathematics,3,3,0.857,False,1.0
+1903086,en,fa,Computer Science,10,11,0.957,True,1.1
+1906387,en,fa,Physics,4,2,0.947,True,0.5
+1912027,en,fa,Mechanical Engineering,6,4,0.438,False,0.667
+1916180,en,fa,Mechanical Engineering,4,4,0.798,True,1.0
+1921421,en,fa,Mathematics,29,29,0.964,True,1.0
+1922952,en,fa,Mathematics,10,9,0.888,True,0.9
+1925015,en,fa,Mechanical Engineering,2,2,0.906,True,1.0
+1930138,en,fa,Mechanical Engineering,7,8,0.791,False,1.143
+1931150,en,fa,Mechanical Engineering,5,5,0.895,True,1.0
+1933056,en,fa,Energy Engineering,3,3,0.901,False,1.0
+1935916,en,fa,Computer Science,11,7,0.966,True,0.636
+3533442,en,fa,general,2,3,1.0,True,1.5
+2539064,en,fa,Life Support Systems,1,1,0.865,False,1.0
+2547194,en,fa,Life Support Systems,4,4,1.039,True,1.0
+4449152,en,fa,general,3,3,1.121,True,1.0
+2043782,en,fa,Physics,9,9,0.888,True,1.0
+2051375,en,fa,Physics,3,3,0.752,True,1.0
+2058313,en,fa,Mechanical Engineering,6,6,0.947,True,1.0
+2076829,en,fa,Physics,1,1,0.772,True,1.0
+2081324,en,fa,Mathematics,19,19,1.045,True,1.0
+2081862,en,fa,Mechanical Engineering,8,8,0.865,True,1.0
+4712023,en,fa,general,2,2,1.159,True,1.0
+2437545,en,fa,Materials Science,1,1,0.785,False,1.0
+2447520,en,fa,Materials Science,6,5,1.047,True,0.833
+2450615,en,fa,Materials Science,1,1,0.829,False,1.0
+2457781,en,fa,Energetic Materials & Propulsion Chemistry,25,25,0.951,True,1.0
+2459083,en,fa,Naval Architecture,1,1,0.654,True,1.0
+2463391,en,fa,Materials Science,1,1,0.909,False,1.0
+2475680,en,fa,Energetic Materials & Propulsion Chemistry,1,1,1.556,False,1.0
+2483660,en,fa,Materials Science,1,1,1.0,False,1.0
+2484977,en,fa,Naval Architecture,3,3,0.86,True,1.0
+1295410,en,fa,Computer Science,2,2,0.848,True,1.0
+503092,en,fa,Energy Engineering,1,1,1.033,False,1.0
+504677,en,fa,Earth and Environmental Sciences,3,3,0.783,True,1.0
+523717,en,fa,Physics,8,10,0.893,True,1.25
+525371,en,fa,Electrical and Electronic Engineering,4,4,0.744,True,1.0
+527377,en,fa,Interdisciplinary Domains,4,4,0.937,False,1.0
+534836,en,fa,Earth and Environmental Sciences,4,4,0.759,True,1.0
+540529,en,fa,Earth and Environmental Sciences,17,17,0.922,False,1.0
+548597,en,fa,Mathematics,5,5,0.866,True,1.0
+2764086,en,fa,Ocean,1,1,0.933,False,1.0
+2770057,en,fa,Ocean,36,28,0.858,True,0.778
+2287201,en,fa,Materials Science,3,3,0.996,True,1.0
+2294443,en,fa,Materials Science,1,1,0.871,True,1.0
+2298111,en,fa,Materials Science,18,17,0.894,True,0.944
+2308592,en,fa,Materials Science,1,1,0.943,False,1.0
+2327009,en,fa,Materials Science,79,79,0.955,False,1.0
+554295,en,fa,Mathematics,1,2,0.788,True,2.0
+555320,en,fa,Physics,1,1,0.731,False,1.0
+566602,en,fa,Interdisciplinary Domains,1,1,0.907,True,1.0
+566916,en,fa,Physics,6,9,0.905,False,1.5
+599435,en,fa,Physics,4,4,0.989,False,1.0
+754491,en,fa,Physics,8,8,0.933,True,1.0
+755333,en,fa,Interdisciplinary Domains,10,11,1.045,True,1.1
+757775,en,fa,Interdisciplinary Domains,3,3,1.0,False,1.0
+760936,en,fa,Interdisciplinary Domains,9,9,0.989,True,1.0
+765370,en,fa,Interdisciplinary Domains,12,12,1.152,False,1.0
+773705,en,fa,Materials Science,23,21,0.906,True,0.913
+776945,en,fa,Materials Science,1,1,0.595,False,1.0
+777002,en,fa,Interdisciplinary Domains,12,14,0.831,False,1.167
+781326,en,fa,Mechanical Engineering,14,24,0.954,False,1.714
+781832,en,fa,Physics,9,9,0.974,True,1.0
+1948789,en,fa,Mechanical Engineering,1,1,0.792,False,1.0
+1966742,en,fa,Physics,1,1,1.333,False,1.0
+1976432,en,fa,Physics,1,1,0.725,True,1.0
+1979103,en,fa,Mechanical Engineering,9,9,1.049,True,1.0
+1979260,en,fa,Mechanical Engineering,1,2,0.805,False,2.0
+1981945,en,fa,Mathematics,6,7,0.83,True,1.167
+1981958,en,fa,Mathematics,10,10,0.874,False,1.0
+3848464,en,fa,general,1,1,1.059,False,1.0
+5101509,en,fa,general,1,1,1.036,True,1.0
+1792063,en,fa,Computer Science,9,9,0.934,True,1.0
+1793172,en,fa,Mathematics,4,3,1.085,True,0.75
+1805363,en,fa,Physics,7,5,1.024,True,0.714
+1805903,en,fa,Physics,2,2,0.862,True,1.0
+1813962,en,fa,Mathematics,2,2,0.889,True,1.0
+1827095,en,fa,Physics,1,1,0.911,False,1.0
+1833435,en,fa,Computer Science,17,14,0.862,True,0.824
+1839641,en,fa,Mechanical Engineering,1,1,0.837,True,1.0
+2700017,en,fa,Chemistry,50,50,0.915,True,1.0
+2724815,en,fa,Chemistry,1,1,0.899,False,1.0

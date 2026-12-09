@@ -1,0 +1,16 @@
+
+== en2fa (n_base=203 n_ruen=203 n_100826=203)
+comet_score       base -> ruen     n=203   delta=+0.0413 CI95=[+0.0225,+0.0608] win/tie/loss=0.62/0.04/0.34 SIG
+metricx_score     base -> ruen     n=203   delta=+0.3174 CI95=[+0.1021,+0.5411] win/tie/loss=0.55/0.04/0.41 SIG
+comet_score       base -> 100826   n=203   delta=+0.0344 CI95=[+0.0157,+0.0541] win/tie/loss=0.65/0.04/0.31 SIG
+metricx_score     base -> 100826   n=203   delta=+0.1806 CI95=[-0.0362,+0.4001] win/tie/loss=0.54/0.03/0.43 ns
+comet_score     100826 -> ruen     n=203   delta=+0.0069 CI95=[-0.0018,+0.0157] win/tie/loss=0.38/0.29/0.33 ns
+metricx_score   100826 -> ruen     n=203   delta=+0.1368 CI95=[+0.0261,+0.2566] win/tie/loss=0.39/0.30/0.31 SIG
+
+== ru2fa (n_base=1000 n_ruen=1000 n_100826=1000)
+comet_score       base -> ruen     n=1000  delta=+0.0222 CI95=[+0.0153,+0.0292] win/tie/loss=0.57/0.01/0.42 SIG
+metricx_score     base -> ruen     n=1000  delta=-0.1410 CI95=[-0.2407,-0.0458] win/tie/loss=0.45/0.01/0.53 SIG
+comet_score       base -> 100826   n=1000  delta=-0.0049 CI95=[-0.0123,+0.0027] win/tie/loss=0.47/0.01/0.52 ns
+metricx_score     base -> 100826   n=1000  delta=-0.5357 CI95=[-0.6366,-0.4365] win/tie/loss=0.36/0.01/0.62 SIG
+comet_score     100826 -> ruen     n=1000  delta=+0.0271 CI95=[+0.0210,+0.0331] win/tie/loss=0.60/0.04/0.36 SIG
+metricx_score   100826 -> ruen     n=1000  delta=+0.3947 CI95=[+0.3073,+0.4838] win/tie/loss=0.58/0.05/0.37 SIG
